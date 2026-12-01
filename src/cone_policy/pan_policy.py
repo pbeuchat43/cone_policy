@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Paul N. Beuchat. SPDX-License-Identifier: MIT
 """Choose a normalized, left-positive pan position after each processed capture."""
 import math
+from numbers import Real
 
 from .pan_servo import PAN_LIMIT_RAD
 from .policy_parameters import PARAMS
@@ -12,6 +13,14 @@ _LIMIT = PAN_LIMIT_RAD
 _HALF_GRID_STEPS = math.ceil(_PAN.limit_deg / _PAN.grid_max_step_deg)
 _GRID = tuple(math.radians(i * _PAN.limit_deg / _HALF_GRID_STEPS)
               for i in range(-_HALF_GRID_STEPS, _HALF_GRID_STEPS + 1))
+
+
+def validate_pan_inputs(dt_s, pan_rad, rgb_half_fov_rad):
+    """Validate the exposure geometry before applying a search or slew update."""
+    if (not all(isinstance(value, Real) and math.isfinite(value)
+                for value in (dt_s, pan_rad, rgb_half_fov_rad))
+            or dt_s <= 0. or not 0. < rgb_half_fov_rad < math.pi / 2):
+        raise ValueError("invalid pan timing, angle or horizontal half field of view")
 
 
 def _preview_bearing(path, pivot):
@@ -32,24 +41,26 @@ def _preview_bearing(path, pivot):
     return math.atan2(y-pivot[1],dx) if dx > _PAN.min_forward_m else None
 
 
-def _track_bearings(tracks, pivot):
+def _cone_estimate_bearings(cone_estimates, pivot):
     bearings = []
-    for track in tracks:
-        x = track["xy"][0]-pivot[0]
-        y = track["xy"][1]-pivot[1]
-        age = track["unseen_s"]
+    for cone_estimate in cone_estimates:
+        x = cone_estimate["xy"][0]-pivot[0]
+        y = cone_estimate["xy"][1]-pivot[1]
+        age = cone_estimate["unseen_s"]
         distance = math.hypot(x,y)
-        if (x <= _PAN.min_forward_m or not _PAN.track_min_range_m <= distance <= _PAN.track_max_range_m
-                or age > _PAN.track_max_unseen_s):
+        if (x <= _PAN.min_forward_m
+                or not _PAN.cone_estimate_min_range_m <= distance <= _PAN.cone_estimate_max_range_m
+                or age > _PAN.cone_estimate_max_unseen_s):
             continue
-        reliability = 1. if track["hits"] >= _PAN.track_confirm_hits else _PAN.track_unconfirmed_weight
-        near_weight = _PAN.near_track_weight if x <= _PAN.near_track_forward_m else 1.
-        weight = reliability * math.exp(-age / _PAN.track_decay_s) * near_weight
+        reliability = (1. if cone_estimate["observation_count"] >= _PAN.cone_estimate_min_confirmed_observation_count
+                       else _PAN.cone_estimate_unconfirmed_weight)
+        near_weight = _PAN.near_cone_estimate_weight if x <= _PAN.near_cone_estimate_forward_m else 1.
+        weight = reliability * math.exp(-age / _PAN.cone_estimate_decay_s) * near_weight
         bearings.append((math.atan2(y,x),weight))
     return bearings
 
 
-def _aim_for_tracks(bearings, current, half_fov, preview):
+def _aim_for_cone_estimates(bearings, current, half_fov, preview):
     """Score angular visibility of each distinct cone over the shaft's travel."""
     best_target, best_rank = 0., None
     weight_sum = sum(weight for _,weight in bearings)
@@ -72,7 +83,7 @@ def _aim_for_tracks(bearings, current, half_fov, preview):
 
 
 class PanPolicy:
-    """Uses the planner's current base-frame tracks and selected path, plus camera calibration."""
+    """Uses the planner's current base-frame cone estimates and selected path, plus camera calibration."""
 
     def __init__(self, rule):
         if rule not in PAN_RULES:
@@ -123,9 +134,7 @@ class PanPolicy:
 
     def update(self, decision, dt_s, pan_rad, rgb_half_fov_rad, *, pivot_xy=(0.,0.), fresh=True,
                ego_delta=None):
-        if not (math.isfinite(dt_s) and dt_s > 0. and math.isfinite(pan_rad)
-                and 0. < rgb_half_fov_rad < math.pi/2):
-            raise ValueError("invalid pan timing, angle or horizontal half field of view")
+        validate_pan_inputs(dt_s, pan_rad, rgb_half_fov_rad)
         path = decision.get("path", ()) if fresh else ()
         supported = decision.get("state") == "driving" and len(path) >= 2
         phase, search_target = self._search_step(supported, dt_s, pan_rad)
@@ -135,7 +144,7 @@ class PanPolicy:
             preview, debug = pursuit_gaze(decision, ego_delta, pivot_xy) if supported else (None, {})
         else:
             preview = _preview_bearing(path, pivot_xy)
-        bearings = _track_bearings(decision.get("tracks", ()), pivot_xy) if fresh else []
+        bearings = _cone_estimate_bearings(decision.get("cone_estimates", ()), pivot_xy) if fresh else []
 
         mode = self.rule
         if search_target is not None:
@@ -149,12 +158,12 @@ class PanPolicy:
             wanted = preview if supported and preview is not None else 0.
         elif bearings:
             preferred = preview if self.rule == "hybrid" and supported else None
-            wanted = _aim_for_tracks(bearings, pan_rad, rgb_half_fov_rad, preferred)
+            wanted = _aim_for_cone_estimates(bearings, pan_rad, rgb_half_fov_rad, preferred)
         else:
             wanted = preview if self.rule == "hybrid" and supported and preview is not None else 0.
 
         wanted = max(-_LIMIT, min(_LIMIT, wanted))
-        rate_step = math.radians(_PAN.command_rate_deg_s) * dt_s
+        rate_step = math.radians(_PAN.command_rate_deg_per_s) * dt_s
         if search_target is not None or self.rule == "fixed":
             # Reach the mechanical stops and fixed-forward center exactly, at bounded slew.
             self.command_angle = max(self.command_angle - rate_step, min(self.command_angle + rate_step, wanted))
@@ -164,6 +173,6 @@ class PanPolicy:
                 step = -math.expm1(-dt_s / _PAN.command_filter_s) * delta
                 self.command_angle += max(-rate_step, min(rate_step, step))
         return dict(rule=self.rule, mode=mode, command=self.command_angle / _LIMIT, target_rad=wanted,
-                    preview_rad=preview, scored_tracks=len(bearings), path_supported=supported,
+                    preview_rad=preview, scored_cone_estimate_count=len(bearings), path_supported=supported,
                     lost_s=self.lost_s, search_phase=phase, search_extrema_completed=self.extrema_completed,
                     **debug)

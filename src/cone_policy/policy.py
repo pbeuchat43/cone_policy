@@ -15,7 +15,7 @@ from scipy.spatial import Delaunay, QhullError
 from .policy_parameters import PARAMS
 
 
-TRACKING = PARAMS.tracking
+CONE_ESTIMATION = PARAMS.cone_estimation
 GATES = PARAMS.gates
 ROWS = PARAMS.row_evidence
 BOUNDARY = PARAMS.boundary
@@ -29,12 +29,12 @@ WHEELBASE = VEHICLE.wheelbase_m
 REAR_X = -WHEELBASE/2
 FRONT_FROM_REAR_M = WHEELBASE + VEHICLE.front_overhang_m
 LOOKAHEAD = PURSUIT.lookahead_m
-SPEED = PARAMS.modes.cruise_speed_m_s
+SPEED = PARAMS.modes.cruise_speed_m_per_s
 MAX_STEERING = PURSUIT.max_steering_rad
 HORIZON = GATES.horizon_m
 MIN_CONE_CLEARANCE = VEHICLE.half_width_m + VEHICLE.cone_radius_m + FOOTPRINT.centerline_margin_m
-EUCLIDEAN_GATE = TRACKING.association_distance_m
-CHI2_GATE = TRACKING.association_chi2
+EUCLIDEAN_GATE = CONE_ESTIMATION.association_distance_m
+CHI2_GATE = CONE_ESTIMATION.association_chi2
 
 
 def rotation(angle):
@@ -50,18 +50,18 @@ def predict(point, covariance, delta, delta_cov):
     return updated, r @ covariance @ r.T + g @ delta_cov @ g.T
 
 
-def associate(tracks, observations):
+def associate(cone_estimates, observations):
     """Maximum-cardinality gated assignment, then minimum total squared Mahalanobis distance."""
-    if not tracks or not observations:
+    if not cone_estimates or not observations:
         return []
     measurements = np.asarray([z for z, _ in observations])
     noises = np.asarray([r for _, r in observations])
-    n, m = len(tracks), len(observations)
-    # A dummy column per track lets it remain unmatched. Missing one permitted
+    n, m = len(cone_estimates), len(observations)
+    # A dummy column per cone estimate lets it remain unmatched. Missing one permitted
     # pair costs more than the largest possible difference between full matches.
     miss = (min(m,n)+1)*CHI2_GATE
     costs = np.full((n, m+n), miss)
-    for i, (mean, p) in enumerate(tracks):
+    for i, (mean, p) in enumerate(cone_estimates):
         d = measurements-mean
         innovation = p+noises
         solved = np.linalg.solve(innovation, d[...,None])[...,0]
@@ -82,20 +82,26 @@ def delaunay(points):
 
 
 @dataclass
-class Track:
-    id: int
+class ConeEstimate:
+    """One remembered cone in the chassis frame. The creating observation counts as one."""
+
+    cone_id: int
     mean: np.ndarray
     covariance: np.ndarray
-    hits: int = 1
+    observation_count: int = 1
     unseen: float = 0.
+
+    @property
+    def is_confirmed(self) -> bool:
+        return self.observation_count >= CONE_ESTIMATION.min_confirmed_observation_count
 
 
 def observation_noise(x, y):
     # Cone estimates summarize a central depth ROI. Range noise grows with
     # distance; rotation uncertainty enters separately through the VO Jacobian.
     distance = math.hypot(x,y)
-    return np.diag([(TRACKING.observation_x_std_base_m + TRACKING.observation_x_std_per_m*distance)**2,
-                    (TRACKING.observation_y_std_base_m + TRACKING.observation_y_std_per_m*distance)**2])
+    return np.diag([(CONE_ESTIMATION.observation_x_std_base_m + CONE_ESTIMATION.observation_x_std_per_m*distance)**2,
+                    (CONE_ESTIMATION.observation_y_std_base_m + CONE_ESTIMATION.observation_y_std_per_m*distance)**2])
 
 
 def angle_error(a, b):
@@ -107,17 +113,17 @@ class Gate:
     midpoint: np.ndarray
     edge: np.ndarray
     width: float
-    track_ids: tuple
+    cone_ids: tuple
 
 
 MIN_GATE_WIDTH = GATES.min_width_m
 
 
-def triangulate(tracks):
+def triangulate(cone_estimates):
     """Build the local gate graph once. An intervening landmark can split a gate."""
     gates = {}
     neighbours = defaultdict(list)
-    points = np.array([t.mean for t in tracks])
+    points = np.array([estimate.mean for estimate in cone_estimates])
     triangles = delaunay(points)
     rejected = set()
     for i,(a,b,c) in enumerate(triangles):
@@ -141,7 +147,8 @@ def triangulate(tracks):
                     rejected.add(key)
                     continue
                 midpoint = (points[u]+points[v])/2
-                gates[key] = Gate(midpoint,edge,length,(tracks[u].id,tracks[v].id))
+                cone_ids = (cone_estimates[u].cone_id, cone_estimates[v].cone_id)
+                gates[key] = Gate(midpoint, edge, length, cone_ids)
             edges.append(key)
         for key in edges:
             neighbours[key].extend((i,other) for other in edges if other!=key)
@@ -192,7 +199,7 @@ def clear_pursuit_arc(steer, length, positions):
     return False
 
 
-def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, continuing_row=False, sweep_distance=None, prior_sides=None):
+def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width=None, continuing_row=False, sweep_distance=None, prior_sides=None):
     """Search forward paths through neighbouring triangles, validating each prospective winner.
 
     Width is measured normal to travel. A gradual change costs little and a
@@ -200,13 +207,13 @@ def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, c
     """
     rear = np.array([REAR_X,0.])
     sweep_distance = lookahead if sweep_distance is None else sweep_distance
-    gates,adjacent,n_triangles = triangulate(tracks)
-    positions = np.asarray([t.mean for t in tracks])
-    info = dict(triangles=n_triangles,candidate_gates=len(gates),candidate_paths=0)
-    confirmed = {t.id for t in tracks if t.hits>=TRACKING.confirmed_hits}
+    gates,adjacent,n_triangles = triangulate(cone_estimates)
+    positions = np.asarray([estimate.mean for estimate in cone_estimates])
+    info = dict(triangle_count=n_triangles,candidate_gate_count=len(gates),best_path_update_count=0)
+    confirmed = {estimate.cone_id for estimate in cone_estimates if estimate.is_confirmed}
     roots = []
     for key,gate in gates.items():
-        if confirmed and not confirmed.issuperset(gate.track_ids):
+        if confirmed and not confirmed.issuperset(gate.cone_ids):
             continue
         dx,dy = gate.midpoint-rear
         width = abs(gate.edge[1])
@@ -222,7 +229,7 @@ def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, c
     group_end = roots[0][0] + GATES.root_distance_group_m
     best_score, best_ids = -math.inf, ()
     transitions = {}
-    by_id = {t.id:t for t in tracks}
+    by_id = {estimate.cone_id: estimate for estimate in cone_estimates}
     short_paths = []
 
     def validated_score(ids, score, incumbent):
@@ -234,15 +241,16 @@ def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, c
         score -= GATES.target_shift_penalty*shift
         if score <= incumbent or not clear_pursuit_arc(steer,sweep_distance,positions):
             return -math.inf
-        evidence = bilateral_evidence(path,[gates[k].track_ids for k in ids],tracks,
+        evidence = bilateral_evidence(path,[gates[k].cone_ids for k in ids],cone_estimates,
                     anchor_horizon=lookahead+ROWS.anchor_extension_m,relaxed=True,
                     previous_width=previous_width,confirm_near=continuing_row and shift>ROWS.transition_shift_m)
         if evidence is None:
             return -math.inf
         if prior_sides:
             anchors,_ = evidence
-            conflicts = sum(t in prior_sides and prior_sides[t]!=side and by_id[t].unseen<=FRESH_ROW_S
-                            for t,side in anchors.items())
+            conflicts = sum(cone_id in prior_sides and prior_sides[cone_id] != side
+                            and by_id[cone_id].unseen <= FRESH_ROW_S
+                            for cone_id, side in anchors.items())
             score -= GATES.side_conflict_penalty*conflicts
         return score
 
@@ -270,13 +278,13 @@ def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, c
                 elif score>best_score:
                     score = validated_score(ids,score,best_score)
                     if score>best_score:
-                        info['candidate_paths']+=1
+                        info['best_path_update_count']+=1
                         best_score,best_ids=score,ids
             if length>=HORIZON:
                 continue
             for triangle,target in adjacent[ids[-1]]:
                 if (triangle in triangles or target in ids
-                    or (confirmed and not confirmed.issuperset(gates[target].track_ids))):
+                    or (confirmed and not confirmed.issuperset(gates[target].cone_ids))):
                     continue
                 key=ids[-1],target
                 if key not in transitions:
@@ -324,11 +332,11 @@ def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, c
             if score>best_score:
                 score = validated_score(ids,score,best_score)
                 if score>best_score:
-                    info['candidate_paths']+=1
+                    info['best_path_update_count']+=1
                     best_score,best_ids,chosen_group=score,ids,group
     if not best_ids:
         return [],[],info
-    return [rear.tolist()]+[gates[k].midpoint.tolist() for k in best_ids], [gates[k].track_ids for k in best_ids],info
+    return [rear.tolist()]+[gates[k].midpoint.tolist() for k in best_ids], [gates[k].cone_ids for k in best_ids],info
 
 
 def _steering_to(target_from_rear):
@@ -385,13 +393,13 @@ def path_preview(path):
 
 
 # Visibility is short enough that missing a few frames is normal. Do not let
-# tracks from one vanished boundary renew evidence for a bilateral corridor.
+# cone estimates from one vanished boundary renew evidence for a bilateral corridor.
 FRESH_ROW_S = ROWS.fresh_age_s
 
 
-def bilateral_evidence(path, gates, tracks, *, anchor_horizon, relaxed, previous_width, confirm_near=False):
+def bilateral_evidence(path, gates, cone_estimates, *, anchor_horizon, relaxed, previous_width, confirm_near=False):
     """Measure gate widths and retain side anchors near the current pursuit target."""
-    by_id = {t.id:t for t in tracks}
+    by_id = {estimate.cone_id: estimate for estimate in cone_estimates}
     sides, fresh_left, fresh_right, widths = {}, set(), set(), []
     anchors = {}
     row_vertices = {1:[], -1:[]}
@@ -429,7 +437,7 @@ def bilateral_evidence(path, gates, tracks, *, anchor_horizon, relaxed, previous
         # can corroborate a width change. A sharply oblique root cannot.
         if math.dist(path[i],path[1])<=ROWS.entrance_radius_m:
             for side,point in ((1,left),(-1,right)):
-                if by_id[point].hits>=TRACKING.confirmed_hits and by_id[point].unseen<=FRESH_ROW_S:
+                if by_id[point].is_confirmed and by_id[point].unseen <= FRESH_ROW_S:
                     first_gate_rows[side].add(point)
         if by_id[left].unseen <= FRESH_ROW_S:
             fresh_left.add(left)
@@ -449,7 +457,7 @@ def bilateral_evidence(path, gates, tracks, *, anchor_horizon, relaxed, previous
             if (abs(path[1][1]) > ROWS.entrance_max_lateral_per_m*dx
                     or min(map(len,first_gate_rows.values())) < ROWS.entrance_min_confirmed_per_side):
                 return None
-    if confirm_near and any(sum(by_id[i].hits>=TRACKING.confirmed_hits and i in anchors for i in group)
+    if confirm_near and any(sum(by_id[i].is_confirmed and i in anchors for i in group)
                             < ROWS.transition_min_anchors_per_side for group in (fresh_left,fresh_right)):
         return None
     return anchors,width
@@ -476,14 +484,14 @@ def fitted_boundary(points):
     return np.asarray(fitted),np.asarray(angles)
 
 
-def boundary_chains(tracks):
+def boundary_chains(cone_estimates):
     """Build a bounded set of longitudinal chains; a displaced cone may be skipped."""
     chains = []
-    for j,t in enumerate(tracks):
-        x,y = t.mean
+    for j, estimate in enumerate(cone_estimates):
+        x,y = estimate.mean
         options = [(0.,(j,),0.)] if x<=BOUNDARY.chain_start_max_x_m else []
         for i in range(j-1,-1,-1):
-            dx,dy = t.mean-tracks[i].mean
+            dx,dy = estimate.mean - cone_estimates[i].mean
             if dx > BOUNDARY.chain_max_gap_m:
                 break
             gap = math.hypot(dx,dy)
@@ -508,30 +516,34 @@ def boundary_chains(tracks):
     return sorted(candidates,key=lambda c:c[0],reverse=True)
 
 
-def single_boundary(tracks, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(), allow_cold=False, sweep_distance=None):
+def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(), allow_cold=False, sweep_distance=None):
     """Fit a measured row, then test both inward offsets against the vehicle and history."""
     sweep_distance = lookahead if sweep_distance is None else sweep_distance
-    ordered = sorted((t for t in tracks if BOUNDARY.min_x_m <= t.mean[0] <= BOUNDARY.max_x_m
-                      and abs(t.mean[1]) < BOUNDARY.max_abs_y_m and t.unseen <= BOUNDARY.max_unseen_s),
-                     key=lambda t:t.mean[0])
+    ordered = sorted(
+        (estimate for estimate in cone_estimates
+         if BOUNDARY.min_x_m <= estimate.mean[0] <= BOUNDARY.max_x_m
+         and abs(estimate.mean[1]) < BOUNDARY.max_abs_y_m and estimate.unseen <= BOUNDARY.max_unseen_s),
+        key=lambda estimate: estimate.mean[0],
+    )
     rear = np.array([REAR_X,0.])
-    obstacles = np.array([t.mean for t in tracks])
+    obstacles = np.array([estimate.mean for estimate in cone_estimates])
     prior_target = preferred_pursuit(previous,lookahead)[1] if len(previous)>1 else None
     full_candidates, short_candidates = [], []
     for chain_score,indices,_ in boundary_chains(ordered):
         chain = [ordered[i] for i in indices]
-        ids = [t.id for t in chain]
-        fresh = [t.id for t in chain if t.hits>=TRACKING.confirmed_hits and t.unseen<=FRESH_ROW_S]
+        ids = [estimate.cone_id for estimate in chain]
+        fresh = [estimate.cone_id for estimate in chain
+                 if estimate.is_confirmed and estimate.unseen <= FRESH_ROW_S]
         anchors = [i for i in ids if i in sides]
         if (len(fresh) < BOUNDARY.min_fresh_points
                 or (not anchors and (not allow_cold or len(fresh) < BOUNDARY.cold_min_fresh_points))):
             continue
-        positions = np.array([t.mean for t in chain])
+        positions = np.array([estimate.mean for estimate in chain])
         if np.linalg.norm(positions[-1]-positions[0]) < BOUNDARY.min_span_m:
             continue
         fitted,heading = fitted_boundary(positions)
         normals = np.column_stack((-np.sin(heading),np.cos(heading)))
-        # With no inherited track IDs we assume a vehicle facing along the
+        # With no inherited cone IDs we assume a vehicle facing along the
         # corridor. The signed distance to the *near row tangent*, not the
         # sign of curvature or of far-away cones, determines its plausible side.
         separation = float((fitted[0]-rear)@normals[0])
@@ -569,7 +581,7 @@ def single_boundary(tracks, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed
                                               and abs(c[1]-steer)>BOUNDARY.ambiguous_steering_gap_rad))
            for c in candidates[1:]):
         return None
-    return dict(path=path.tolist(),boundary_side="left" if side>0 else "right",boundary_track_ids=ids,
+    return dict(path=path.tolist(),boundary_side="left" if side>0 else "right",boundary_cone_ids=ids,
                 side_anchor_ids=anchors,fresh_boundary_ids=fresh,boundary_source="history" if anchors else "cold_geometry",
                 boundary_fit_points=fitted.tolist(),boundary_tangents_rad=heading.tolist(),inferred_centers=centers.tolist())
 
@@ -584,18 +596,20 @@ class SupportedPath:
     age_s: float = 0.
 
     @classmethod
-    def from_decision(cls, mode, sides, path, tracks):
-        anchors = {t.id: t.mean.copy() for t in tracks if t.id in sides and
-                   t.hits >= TRACKING.confirmed_hits and
-                   np.linalg.eigvalsh(t.covariance)[-1] <= PARAMS.continuation.max_sigma_m**2}
+    def from_decision(cls, mode, sides, path, cone_estimates):
+        anchors = {
+            estimate.cone_id: estimate.mean.copy() for estimate in cone_estimates
+            if estimate.cone_id in sides and estimate.is_confirmed
+            and np.linalg.eigvalsh(estimate.covariance)[-1] <= PARAMS.continuation.max_sigma_m**2
+        }
         if len(anchors) < 2 or len(anchors) != len(sides):
             return None
         return cls(mode, sides.copy(), anchors, np.array(path[1:], dtype=float))
 
-    def follow(self, d, dt, speed, measurements, tracks, lookahead, sweep_distance):
+    def follow(self, d, dt, speed, measurements, cone_estimates, lookahead, sweep_distance):
         limits = PARAMS.continuation
         self.age_s += dt
-        if self.age_s > limits.max_duration_s + 1e-10 or speed <= PARAMS.recovery.still_max_speed_m_s:
+        if self.age_s > limits.max_duration_s + 1e-10 or speed <= PARAMS.recovery.still_max_speed_m_per_s:
             return None
         r = rotation(-d[2])
         self.anchors = {i: r @ (xy-d[:2]) for i, xy in self.anchors.items()}
@@ -606,7 +620,7 @@ class SupportedPath:
         self.vertices = self.vertices[forward[0]:]
         rear = np.array([REAR_X, 0.])
         path = np.vstack((rear, self.vertices))
-        current = {t.id:t for t in tracks}
+        current = {estimate.cone_id: estimate for estimate in cone_estimates}
         ids = sorted(self.anchors.keys() & measurements.keys() & current.keys())
         if len(ids) < 2 or (self.mode == "bilateral_delaunay" and {self.sides[i] for i in ids} != {-1, 1}):
             return None
@@ -615,12 +629,12 @@ class SupportedPath:
         if sigma > limits.max_sigma_m or residual > limits.max_residual_m:
             return None
         tau = dt + FOOTPRINT.command_transit_s
-        brake = VEHICLE.brake_m_s2
+        brake = VEHICLE.brake_m_per_s2
         distance = math.dist(rear, path[-1])
         if speed*tau + speed**2/(2*brake) > distance:
             return None
         steer, target = preferred_pursuit(path, lookahead)
-        positions = np.array([t.mean for t in tracks])
+        positions = np.array([estimate.mean for estimate in cone_estimates])
         if (target is None or not clear_pursuit_arc(steer, sweep_distance, positions)
                 or any(not clear_segment(a, b, positions) for a, b in zip(path, path[1:])
                        if np.linalg.norm(b-a) > 1e-9)):
@@ -629,21 +643,20 @@ class SupportedPath:
         return dict(path=path.tolist(), path_mode="path_continuation", reason="supported_path_continuation",
                     continuation_age_s=self.age_s, continuation_source_mode=self.mode,
                     continuation_support_ids=sorted(self.anchors), continuation_current_ids=ids,
-                    continuation_observations=[dict(id=i, xy=measurements[i].tolist()) for i in ids],
+                    continuation_observations=[dict(cone_id=i, xy=measurements[i].tolist()) for i in ids],
                     continuation_max_sigma_m=sigma, continuation_match_residual_m=residual,
-                    continuation_speed_limit_m_s=min(limits.max_speed_m_s, stop_limit))
+                    continuation_speed_limit_m_per_s=min(limits.max_speed_m_per_s, stop_limit))
 
 
 class Policy:
-    def __init__(self, speed_m_s=SPEED, adaptive=PARAMS.modes.adaptive, *,
+    def __init__(self, speed_m_per_s=SPEED, adaptive=PARAMS.modes.adaptive, *,
                  offset_mode=PARAMS.modes.offset_mode, boundary_offset_m=BOUNDARY.fixed_offset_m,
                  max_motion_rates=None, continuation_enabled=PARAMS.continuation.enabled):
-        if not math.isfinite(speed_m_s) or not 0 < speed_m_s <= VEHICLE.max_command_speed_m_s:
-            raise ValueError(f"cruise speed must be in (0, {VEHICLE.max_command_speed_m_s:g}] m/s")
-        self.speed_m_s = float(speed_m_s)
+        if not math.isfinite(speed_m_per_s) or not 0 < speed_m_per_s <= VEHICLE.max_command_speed_m_per_s:
+            raise ValueError(f"cruise speed must be in (0, {VEHICLE.max_command_speed_m_per_s:g}] m/s")
+        self.speed_m_per_s = float(speed_m_per_s)
         self.max_motion_rates = max_motion_rates
         self.continuation_enabled = continuation_enabled
-        self.supported_path = None
         self.adaptive = bool(adaptive)
         if offset_mode not in ("fixed","remembered"):
             raise ValueError("offset mode must be fixed or remembered")
@@ -651,155 +664,226 @@ class Policy:
             raise ValueError("boundary offset must be positive and finite")
         self.offset_mode = offset_mode
         self.default_offset = float(boundary_offset_m)
+        self.next_cone_id = 1
+        self.cone_estimates = []
+        self.sides = {}
+        self._clear_scene()
+
+    def _clear_scene(self):
+        """Forget cone and path evidence. Local cone IDs remain unique across a pose discontinuity."""
+        self.cone_estimates.clear()
+        self.sides.clear()
         self.remembered_width = None
-        self.tracks = []
-        self.next_id = 1
-        self.previous_path = np.empty((0,2))
+        self.supported_path = None
+        self.previous_path = np.empty((0, 2))
         self.previous_mode = "none"
         self.time_since_observation = math.inf
-        self.sides = {}
         self.since_bilateral_s = self.since_bilateral_m = math.inf
 
     def accepts_delta(self, delta, dt):
         """Test one capture's SE(2) increment against this cone map's motion envelope."""
         d = np.asarray(delta, dtype=float)
-        if d.shape != (3,) or not np.all(np.isfinite(d)) or not 0 < dt <= TRACKING.max_dt_s:
+        if d.shape != (3,) or not np.all(np.isfinite(d)) or not 0 < dt <= CONE_ESTIMATION.max_dt_s:
             return False
-        distance, yaw = TRACKING.max_delta_m, TRACKING.max_delta_yaw_rad
+        distance, yaw = CONE_ESTIMATION.max_delta_m, CONE_ESTIMATION.max_delta_yaw_rad
         if self.max_motion_rates is not None:
-            speed_m_s, yaw_rad_s = self.max_motion_rates
-            distance = max(distance, speed_m_s * dt)
-            yaw = max(yaw, yaw_rad_s * dt)
+            speed_m_per_s, yaw_rad_per_s = self.max_motion_rates
+            distance = max(distance, speed_m_per_s * dt)
+            yaw = max(yaw, yaw_rad_per_s * dt)
         return math.hypot(*d[:2]) <= distance and abs(d[2]) <= yaw
 
-    def step(self, delta, observations, dt=TRACKING.default_dt_s, delta_cov=None, *, uncompensated_speed_m_s=None,
-             tracking_only=False):
+    @staticmethod
+    def _motion_covariance(delta, supplied_covariance):
+        """Use the VO model for an omitted covariance. Reject a supplied covariance outside its limits."""
+        if supplied_covariance is None:
+            length = math.hypot(*delta[:2])
+            std_x = CONE_ESTIMATION.delta_x_std_base_m + CONE_ESTIMATION.delta_x_std_per_m * length
+            std_y = CONE_ESTIMATION.delta_y_std_base_m + CONE_ESTIMATION.delta_y_std_per_m * length
+            std_yaw = (CONE_ESTIMATION.delta_yaw_std_base_rad + CONE_ESTIMATION.delta_yaw_std_per_rad * abs(delta[2])
+                       + CONE_ESTIMATION.delta_yaw_std_rad_per_m * length)
+            return np.diag([std_x**2, std_y**2, std_yaw**2])
+        covariance = np.asarray(supplied_covariance, dtype=float)
+        if covariance.shape != (3, 3) or not np.all(np.isfinite(covariance)):
+            return None
+        if not np.allclose(covariance, covariance.T, atol=1e-9) or np.linalg.eigvalsh(covariance).min() < -1e-9:
+            return None
+        max_variances = [CONE_ESTIMATION.max_delta_xy_std_m**2, CONE_ESTIMATION.max_delta_xy_std_m**2,
+                         CONE_ESTIMATION.max_delta_yaw_std_rad**2]
+        if np.any(np.diag(covariance) > max_variances):
+            return None
+        return covariance
+
+    def _update_cone_estimates(self, observations, delta, covariance, dt, *, save_matches):
+        """Predict, associate and prune the map once. Return matched points and capture diagnostics."""
+        for cone_estimate in self.cone_estimates:
+            cone_estimate.mean, cone_estimate.covariance = predict(
+                cone_estimate.mean, cone_estimate.covariance, delta, covariance)
+            cone_estimate.unseen += dt
+        observations_with_noise = []
+        for point in observations:
+            position = np.asarray(point, dtype=float)
+            if (position.shape != (2,) or not np.all(np.isfinite(position))
+                    or not CONE_ESTIMATION.observation_min_x_m <= position[0] <= CONE_ESTIMATION.observation_max_x_m
+                    or abs(position[1]) > CONE_ESTIMATION.observation_max_abs_y_m):
+                continue
+            if any(np.linalg.norm(position - other) < CONE_ESTIMATION.duplicate_distance_m
+                   for other, _ in observations_with_noise):
+                continue
+            observations_with_noise.append((position, observation_noise(*position)))
+
+        predicted_cone_estimates = [
+            (cone_estimate.mean, cone_estimate.covariance) for cone_estimate in self.cone_estimates
+        ]
+        pairs = associate(predicted_cone_estimates, observations_with_noise)
+        measurements = {}
+        for cone_estimate_index, observation_index in pairs:
+            cone_estimate = self.cone_estimates[cone_estimate_index]
+            position, noise = observations_with_noise[observation_index]
+            if save_matches:
+                measurements[cone_estimate.cone_id] = position
+            gain = np.linalg.solve(cone_estimate.covariance + noise, cone_estimate.covariance.T).T
+            cone_estimate.mean = cone_estimate.mean + gain @ (position - cone_estimate.mean)
+            # Joseph form maintains symmetry and positive semidefiniteness.
+            residual = np.eye(2) - gain
+            cone_estimate.covariance = residual @ cone_estimate.covariance @ residual.T + gain @ noise @ gain.T
+            cone_estimate.observation_count += 1
+            cone_estimate.unseen = 0.
+
+        matched_indices = {index for _, index in pairs}
+        for index, (position, noise) in enumerate(observations_with_noise):
+            if index not in matched_indices:
+                self.cone_estimates.append(ConeEstimate(self.next_cone_id, position.copy(), noise.copy()))
+                self.next_cone_id += 1
+        self.cone_estimates = [
+            cone_estimate for cone_estimate in self.cone_estimates
+            if cone_estimate.unseen <= (CONE_ESTIMATION.confirmed_ttl_s if cone_estimate.is_confirmed
+                                        else CONE_ESTIMATION.tentative_ttl_s)
+            and CONE_ESTIMATION.cone_estimate_min_x_m <= cone_estimate.mean[0] <= CONE_ESTIMATION.cone_estimate_max_x_m
+            and abs(cone_estimate.mean[1]) <= CONE_ESTIMATION.cone_estimate_max_abs_y_m
+            and np.linalg.eigvalsh(cone_estimate.covariance).max() <= CONE_ESTIMATION.cone_estimate_max_std_m**2
+        ]
+        self.time_since_observation = 0. if observations_with_noise else self.time_since_observation + dt
+        report = dict(
+            matched_observation_count=len(pairs),
+            new_cone_estimate_count=len(observations_with_noise) - len(pairs),
+            accepted_observation_count=len(observations_with_noise),
+            cone_estimates=[
+                dict(cone_id=cone_estimate.cone_id, xy=cone_estimate.mean.tolist(),
+                     covariance=cone_estimate.covariance.tolist(), observation_count=cone_estimate.observation_count,
+                     unseen_s=cone_estimate.unseen)
+                for cone_estimate in self.cone_estimates
+            ],
+        )
+        return measurements, report
+
+    def _driving_decision(self, reply, target, steer, sweep_distance):
+        """Limit speed using the distance and curvature of the selected, reachable target."""
+        path = reply["path"]
+        lookahead = reply["preferred_lookahead_m"]
+        speed = reply["speed_reference_m_per_s"]
+        dt = reply["control_dt_s"]
+        length, preview_curvature = path_preview(path)
+        radius = math.dist((REAR_X, 0.), target)
+        if math.isclose(radius, lookahead, rel_tol=0., abs_tol=1e-10):
+            radius = lookahead  # The circle intersection is exact up to floating-point roundoff.
+        pursuit_curvature = 2.*target[1]/radius**2
+        # Preserve the nominal preview time when the last supported point lies closer.
+        lookahead_limit = self.speed_m_per_s * min(1., radius/lookahead)
+        target_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_per_s2 /
+                                 max(abs(pursuit_curvature), SPEED_LIMITS.curvature_floor_per_m))
+        command_speed = min(lookahead_limit, target_limit)
+        if self.adaptive:
+            curvature = max(preview_curvature,abs(pursuit_curvature),SPEED_LIMITS.curvature_floor_per_m)
+            curve_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_per_s2/curvature)
+            braking_distance = max(SPEED_LIMITS.min_braking_distance_m, length-SPEED_LIMITS.horizon_reserve_m)
+            horizon_limit = math.sqrt(2*SPEED_LIMITS.horizon_brake_m_per_s2*braking_distance)
+            accel_limit = speed+SPEED_LIMITS.max_accel_m_per_s2*dt
+            command_speed = min(command_speed,curve_limit,horizon_limit,accel_limit)
+            reply.update(curve_speed_limit_m_per_s=curve_limit,horizon_speed_limit_m_per_s=horizon_limit,
+                         accel_speed_limit_m_per_s=accel_limit)
+        if reply["path_mode"] == "path_continuation":
+            command_speed = min(command_speed, reply["continuation_speed_limit_m_per_s"])
+        else:
+            reply["reason"] = "supported_gate_path" if reply["path_mode"]=="bilateral_delaunay" else "supported_boundary_row"
+        reply.update(speed_m_per_s=command_speed,steering_rad=steer,target=target,state="driving",footprint_sweep_m=sweep_distance,
+                     lookahead_m=radius, lookahead_speed_limit_m_per_s=lookahead_limit, target_speed_limit_m_per_s=target_limit,
+                     path_length_m=length,preview_curvature_per_m=preview_curvature,
+                     pursuit_curvature_per_m=pursuit_curvature)
+        return reply
+
+    def step(self, delta, observations, dt=CONE_ESTIMATION.default_dt_s, delta_cov=None, *, uncompensated_speed_m_per_s=None,
+             estimation_only=False):
         """Update once per stereo/VO capture. delta=None denotes lost relative pose.
 
         Observations are a sequence of detected ground-plane (x,y) positions
         in this capture's base. Output speed and front road-wheel angle are in
-        m/s and radians. The returned path and track covariances share that base.
-        A manual display may request tracking_only to finish after the Kalman update.
+        m/s and radians. The returned path and cone estimate covariances share that base.
+        A manual display may request estimation_only to finish after the Kalman update.
         """
         offset = (self.remembered_width/2 if self.offset_mode=="remembered" and self.remembered_width is not None
                   else self.default_offset)
         reply = dict(boundary_offset_mode=self.offset_mode,boundary_offset_m=offset,
-                     measured_width_m=None,remembered_width_m=self.remembered_width,speed_m_s=0., steering_rad=0., state="stopped", reason="", tracks=[], path=[],
-                     adaptive=self.adaptive, cruise_speed_m_s=self.speed_m_s, lookahead_m=LOOKAHEAD,
-                     preferred_lookahead_m=LOOKAHEAD, lookahead_speed_limit_m_s=None, target_speed_limit_m_s=None,
-                     preview_curvature_per_m=None, vo_speed_m_s=None, control_dt_s=dt,
-                     path_length_m=None, pursuit_curvature_per_m=None, curve_speed_limit_m_s=None,
-                     horizon_speed_limit_m_s=None, accel_speed_limit_m_s=None,
-                     gate_track_ids=[], path_mode="none", candidate_paths=0, candidate_gates=0, triangles=0, target=None,
-                     matched_observations=0, new_tracks=0, accepted_observations=0)
+                     measured_width_m=None,remembered_width_m=self.remembered_width,speed_m_per_s=0., steering_rad=0., state="stopped", reason="", cone_estimates=[], path=[],
+                     adaptive=self.adaptive, cruise_speed_m_per_s=self.speed_m_per_s, lookahead_m=LOOKAHEAD,
+                     preferred_lookahead_m=LOOKAHEAD, lookahead_speed_limit_m_per_s=None, target_speed_limit_m_per_s=None,
+                     preview_curvature_per_m=None, vo_speed_m_per_s=None, control_dt_s=dt,
+                     path_length_m=None, pursuit_curvature_per_m=None, curve_speed_limit_m_per_s=None,
+                     horizon_speed_limit_m_per_s=None, accel_speed_limit_m_per_s=None,
+                     gate_cone_ids=[], path_mode="none", best_path_update_count=0, candidate_gate_count=0, triangle_count=0, target=None,
+                     matched_observation_count=0, new_cone_estimate_count=0, accepted_observation_count=0)
         d = np.asarray(delta,dtype=float)
-        uncompensated = uncompensated_speed_m_s is not None
-        reply.update(ego_compensation=not uncompensated, speed_reference_m_s=None)
+        uncompensated = uncompensated_speed_m_per_s is not None
+        reply.update(ego_compensation=not uncompensated, speed_reference_m_per_s=None)
         if uncompensated:
-            if (delta is not None or not math.isfinite(uncompensated_speed_m_s)
-                    or not 0 <= uncompensated_speed_m_s <= VEHICLE.max_command_speed_m_s):
+            if (delta is not None or not math.isfinite(uncompensated_speed_m_per_s)
+                    or not 0 <= uncompensated_speed_m_per_s <= VEHICLE.max_command_speed_m_per_s):
                 raise ValueError("uncompensated mode requires no ego delta and a valid previous command")
             d = np.zeros(3)
-        if not self.accepts_delta(d, dt):
-            self.supported_path = None
-            self.remembered_width = None
-            reply.update(remembered_width_m=None,boundary_offset_m=self.default_offset)
-            self.tracks.clear()
-            self.sides.clear()
-            self.since_bilateral_s = self.since_bilateral_m = math.inf
-            self.previous_path = np.empty((0,2))
-            self.time_since_observation = math.inf
-            reply["reason"] = "missing_or_discontinuous_vo"
+        covariance = self._motion_covariance(d, delta_cov) if self.accepts_delta(d, dt) else None
+        if covariance is None:
+            self._clear_scene()
+            reply.update(remembered_width_m=None, boundary_offset_m=self.default_offset,
+                         reason="missing_or_discontinuous_vo")
             return reply
-        if delta_cov is None:
-            length = math.hypot(*d[:2])
-            q = np.diag([(TRACKING.delta_x_std_base_m + TRACKING.delta_x_std_per_m*length)**2,
-                         (TRACKING.delta_y_std_base_m + TRACKING.delta_y_std_per_m*length)**2,
-                         (TRACKING.delta_yaw_std_base_rad + TRACKING.delta_yaw_std_per_rad*abs(d[2])
-                          + TRACKING.delta_yaw_std_rad_per_m*length)**2])
-        else:
-            q = np.asarray(delta_cov,dtype=float)
-            if (q.shape != (3,3) or not np.all(np.isfinite(q)) or
-                not np.allclose(q,q.T,atol=1e-9) or np.linalg.eigvalsh(q).min() < -1e-9 or
-                np.any(np.diag(q) > [TRACKING.max_delta_xy_std_m**2, TRACKING.max_delta_xy_std_m**2,
-                                     TRACKING.max_delta_yaw_std_rad**2])):
-                return self.step(None, [], dt)
         # VO reports the base midpoint. Move that displacement to the rear
         # axle, where bicycle-model speed and pure-pursuit curvature are defined.
         rear_dx = d[0]+REAR_X*(math.cos(d[2])-1.)
         rear_dy = d[1]+REAR_X*math.sin(d[2])
-        speed = uncompensated_speed_m_s if uncompensated else math.hypot(rear_dx,rear_dy)/dt
+        speed = uncompensated_speed_m_per_s if uncompensated else math.hypot(rear_dx,rear_dy)/dt
         lookahead = LOOKAHEAD
         if self.adaptive:
             requested = PURSUIT.adaptive_min_lookahead_m + PURSUIT.adaptive_lookahead_time_s*speed
             lookahead = min(PURSUIT.adaptive_max_lookahead_m, max(PURSUIT.adaptive_min_lookahead_m, requested))
         reply.update(lookahead_m=lookahead, preferred_lookahead_m=lookahead,
-                     vo_speed_m_s=None if uncompensated else speed, speed_reference_m_s=speed)
-        for t in self.tracks:
-            t.mean, t.covariance = predict(t.mean,t.covariance,d,q)
-            t.unseen += dt
+                     vo_speed_m_per_s=None if uncompensated else speed, speed_reference_m_per_s=speed)
         prior = (self.previous_path-d[:2]) @ rotation(-d[2]).T
-        obs = []
-        for point in observations:
-            z = np.asarray(point,dtype=float)
-            if (z.shape != (2,) or not np.all(np.isfinite(z))
-                    or not TRACKING.observation_min_x_m <= z[0] <= TRACKING.observation_max_x_m
-                    or abs(z[1]) > TRACKING.observation_max_abs_y_m):
-                continue
-            if any(np.linalg.norm(z-previous)<TRACKING.duplicate_distance_m for previous,_ in obs):
-                continue
-            obs.append((z,observation_noise(*z)))
-        pairs = associate([(t.mean,t.covariance) for t in self.tracks],obs)
-        continuation_active = self.continuation_enabled and not uncompensated and not tracking_only
-        measurements = {self.tracks[i].id:obs[j][0] for i,j in pairs} if continuation_active else {}
-        for i,j in pairs:
-            t = self.tracks[i]
-            z,r = obs[j]
-            gain = np.linalg.solve(t.covariance+r,t.covariance.T).T
-            t.mean = t.mean+gain@(z-t.mean)
-            # Joseph form maintains symmetry and positive semidefiniteness.
-            residual = np.eye(2)-gain
-            t.covariance = residual @ t.covariance @ residual.T + gain @ r @ gain.T
-            t.hits += 1
-            t.unseen = 0.
-        used = {j for _,j in pairs}
-        for j,(z,r) in enumerate(obs):
-            if j not in used:
-                self.tracks.append(Track(self.next_id,z.copy(),r.copy()))
-                self.next_id += 1
-        self.tracks = [
-            t for t in self.tracks
-            if t.unseen <= (TRACKING.confirmed_ttl_s if t.hits>=TRACKING.confirmed_hits else TRACKING.tentative_ttl_s)
-            and TRACKING.track_min_x_m <= t.mean[0] <= TRACKING.track_max_x_m
-            and abs(t.mean[1]) <= TRACKING.track_max_abs_y_m
-            and np.linalg.eigvalsh(t.covariance).max() <= TRACKING.track_max_std_m**2
-        ]
-        self.time_since_observation = 0. if obs else self.time_since_observation+dt
-        reply.update(matched_observations=len(pairs),new_tracks=len(obs)-len(pairs),accepted_observations=len(obs),
-                     tracks=[dict(id=t.id,xy=t.mean.tolist(),covariance=t.covariance.tolist(),hits=t.hits,
-                                  unseen_s=t.unseen) for t in self.tracks])
-        if tracking_only:
+        continuation_active = self.continuation_enabled and not uncompensated and not estimation_only
+        measurements, cone_estimate_report = self._update_cone_estimates(
+            observations, d, covariance, dt, save_matches=continuation_active)
+        reply.update(cone_estimate_report)
+        if estimation_only:
             self.supported_path = None
             return reply
         self.since_bilateral_s += dt
         travel = speed*dt if uncompensated else math.hypot(*d[:2])
         self.since_bilateral_m += travel
-        if self.time_since_observation > TRACKING.observation_timeout_s:
+        if self.time_since_observation > CONE_ESTIMATION.observation_timeout_s:
             self.supported_path = None
             self.previous_path = np.empty((0,2))
             reply["reason"] = "no_recent_cone_observations"
             return reply
-        active_ids = {t.id for t in self.tracks}
+        active_ids = {estimate.cone_id for estimate in self.cone_estimates}
         self.sides = {i:s for i,s in self.sides.items() if i in active_ids}
-        local = [t for t in self.tracks if GATES.local_min_x_m < t.mean[0] < HORIZON+GATES.local_horizon_extension_m
-                 and abs(t.mean[1]) < GATES.local_max_abs_y_m]
+        local = [estimate for estimate in self.cone_estimates
+                 if GATES.local_min_x_m < estimate.mean[0] < HORIZON + GATES.local_horizon_extension_m
+                 and abs(estimate.mean[1]) < GATES.local_max_abs_y_m]
         anchor_horizon = lookahead + ROWS.anchor_extension_m
         # Sweep through one capture, command transit and braking at the plant's limit.
         # Include both measured speed and the fastest next speed the controller can request.
-        next_speed = min(self.speed_m_s,speed+SPEED_LIMITS.max_accel_m_s2*dt) if self.adaptive else self.speed_m_s
+        next_speed = min(self.speed_m_per_s,speed+SPEED_LIMITS.max_accel_m_per_s2*dt) if self.adaptive else self.speed_m_per_s
         sweep_speed = max(speed,next_speed)
         sweep_distance = max(FOOTPRINT.min_sweep_m, sweep_speed*(dt+FOOTPRINT.command_transit_s)
-                             + sweep_speed**2/(2*VEHICLE.brake_m_s2))
+                             + sweep_speed**2/(2*VEHICLE.brake_m_per_s2))
         path,gates,info = select_path(local,prior,lookahead,previous_width=self.remembered_width,
                                      continuing_row=self.previous_mode=="single_boundary",sweep_distance=sweep_distance,
                                      prior_sides=self.sides if self.since_bilateral_s<=ROWS.side_memory_s else None)
@@ -814,7 +898,7 @@ class Policy:
             self.since_bilateral_s = self.since_bilateral_m = 0.
             alpha = -math.expm1(-dt/ROWS.width_memory_time_s)
             self.remembered_width = width if self.remembered_width is None else self.remembered_width+alpha*(width-self.remembered_width)
-            reply.update(path=path,gate_track_ids=gates,path_mode="bilateral_delaunay",measured_width_m=width,
+            reply.update(path=path,gate_cone_ids=gates,path_mode="bilateral_delaunay",measured_width_m=width,
                          remembered_width_m=self.remembered_width,side_anchor_horizon_m=anchor_horizon,
                          gate_search="unified",boundary_offset_m=self.remembered_width/2 if self.offset_mode=="remembered" else self.default_offset)
         else:
@@ -824,15 +908,15 @@ class Policy:
                 path = continuation["path"]
                 steer,target = preferred_pursuit(path,lookahead)
                 side = 1 if continuation["boundary_side"]=="left" else -1
-                support_sides = {i:side for i in continuation["boundary_track_ids"]}
+                support_sides = {i:side for i in continuation["boundary_cone_ids"]}
                 self.sides.update(support_sides)
                 reply.update(continuation,path_mode="single_boundary",
                              since_bilateral_s=self.since_bilateral_s if math.isfinite(self.since_bilateral_s) else None,
                              since_bilateral_m=self.since_bilateral_m if math.isfinite(self.since_bilateral_m) else None)
         if continuation_active and target is not None:
-            self.supported_path = SupportedPath.from_decision(reply["path_mode"], support_sides, path, self.tracks)
+            self.supported_path = SupportedPath.from_decision(reply["path_mode"], support_sides, path, self.cone_estimates)
         elif continuation_active and self.supported_path is not None:
-            bridge = self.supported_path.follow(d, dt, speed, measurements, self.tracks, lookahead, sweep_distance)
+            bridge = self.supported_path.follow(d, dt, speed, measurements, self.cone_estimates, lookahead, sweep_distance)
             if bridge is not None:
                 reply.update(bridge)
                 path = bridge["path"]
@@ -847,31 +931,4 @@ class Policy:
         if reply["path_mode"] != "path_continuation":
             self.previous_mode = reply["path_mode"]
         self.previous_path = np.asarray(path)
-        length, preview_curvature = path_preview(path)
-        radius = math.dist((REAR_X, 0.), target)
-        if math.isclose(radius, lookahead, rel_tol=0., abs_tol=1e-10):
-            radius = lookahead  # The circle intersection is exact up to floating-point roundoff.
-        pursuit_curvature = 2.*target[1]/radius**2
-        # Preserve the nominal preview time when the last supported point lies closer.
-        lookahead_limit = self.speed_m_s * min(1., radius/lookahead)
-        target_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_s2 /
-                                 max(abs(pursuit_curvature), SPEED_LIMITS.curvature_floor_per_m))
-        command_speed = min(lookahead_limit, target_limit)
-        if self.adaptive:
-            curvature = max(preview_curvature,abs(pursuit_curvature),SPEED_LIMITS.curvature_floor_per_m)
-            curve_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_s2/curvature)
-            braking_distance = max(SPEED_LIMITS.min_braking_distance_m, length-SPEED_LIMITS.horizon_reserve_m)
-            horizon_limit = math.sqrt(2*SPEED_LIMITS.horizon_brake_m_s2*braking_distance)
-            accel_limit = speed+SPEED_LIMITS.max_accel_m_s2*dt
-            command_speed = min(command_speed,curve_limit,horizon_limit,accel_limit)
-            reply.update(curve_speed_limit_m_s=curve_limit,horizon_speed_limit_m_s=horizon_limit,
-                         accel_speed_limit_m_s=accel_limit)
-        if reply["path_mode"] == "path_continuation":
-            command_speed = min(command_speed, reply["continuation_speed_limit_m_s"])
-        else:
-            reply["reason"] = "supported_gate_path" if reply["path_mode"]=="bilateral_delaunay" else "supported_boundary_row"
-        reply.update(speed_m_s=command_speed,steering_rad=steer,target=target,state="driving",footprint_sweep_m=sweep_distance,
-                     lookahead_m=radius, lookahead_speed_limit_m_s=lookahead_limit, target_speed_limit_m_s=target_limit,
-                     path_length_m=length,preview_curvature_per_m=preview_curvature,
-                     pursuit_curvature_per_m=pursuit_curvature)
-        return reply
+        return self._driving_decision(reply, target, steer, sweep_distance)

@@ -39,15 +39,15 @@ class RecoveryTests(unittest.TestCase):
         self.supervisor=RepositionRecovery(self.dt,200.)
         self.moved={'valid':True,'latched':False,'source':'native','reason':'consistent_native'}
         self.floor=dict(grounded=True,height_error_m=0.,tilt_deg=0.,support=80)
-        self.path=dict(path_mode='single_boundary',boundary_side='left',target=[1.,0.],speed_m_s=1.,steering_rad=.1)
+        self.path=dict(path_mode='single_boundary',boundary_side='left',target=[1.,0.],speed_m_per_s=1.,steering_rad=.1)
 
     def tick(self,speed=0.,floor=None,request=True,fresh=True,used=None,gyro_gap=False):
         self.stamp+=33_333_333
         raw=dict(valid=True,delta=[speed*self.dt,0.,0.])
-        samples=[dict(timestamp_ns=self.stamp-i*5_000_000,angular_velocity_rad_s=[0.,0.,0.],
-                      specific_force_m_s2=[0.,0.,9.80665]) for i in range(5,-1,-1)]
+        samples=[dict(timestamp_ns=self.stamp-i*5_000_000,angular_velocity_rad_per_s=[0.,0.,0.],
+                      specific_force_m_per_s2=[0.,0.,9.80665]) for i in range(5,-1,-1)]
         action=self.supervisor.observe(self.stamp,raw,samples if not gyro_gap else [],floor or self.floor)
-        decision=self.path if request else dict(speed_m_s=0.,steering_rad=0.,path_mode='none',target=None)
+        decision=self.path if request else dict(speed_m_per_s=0.,steering_rad=0.,path_mode='none',target=None)
         v,_,record=self.supervisor.command(decision,used or self.moved,fresh,3)
         return action,v,record
 
@@ -197,14 +197,14 @@ class RecoveryTests(unittest.TestCase):
 
     def test_filter_reanchors_without_rearming_an_already_initialized_native_tracker(self):
         f=MotionFilter(1/30,dict(base_from_imu=np.eye(4).tolist(),rate_hz=200),mode='screened')
-        f.gravity_first_capture=12; f.capture_index=85; f.mask_next_gravity_interval=True
+        f.first_gravity_sequence=12; f.capture_sequence=85; f.mask_next_gravity_interval=True
         f.latched=True; f.speed=.6; f.stamp=1234; f.points=[[1.,0.]]
         f.reanchor()
         self.assertFalse(f.latched)
         self.assertIsNone(f.stamp)
         self.assertEqual(f.speed,0.)
         self.assertEqual(f.points,[])
-        self.assertEqual((f.gravity_first_capture,f.capture_index,f.mask_next_gravity_interval),(12,85,True))
+        self.assertEqual((f.first_gravity_sequence,f.capture_sequence,f.mask_next_gravity_interval),(12,85,True))
 
 
 if __name__=='__main__':

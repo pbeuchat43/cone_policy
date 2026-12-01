@@ -1,12 +1,16 @@
 # Copyright (c) 2026 Paul N. Beuchat. SPDX-License-Identifier: MIT
 """Run one stateful controller from capture-matched sensor observations."""
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from time import monotonic_ns
 
-from .command_output import CommandResult, finalize_command
-from .motion_filter import FILTER_VERSIONS, MotionEpoch, MotionFilter, validate_motion_metadata
-from .pan_policy import PanPolicy
+import numpy as np
+
+from .command_output import CommandResult, detection_is_fresh, finalize_command
+from .motion_filter import FILTER_VERSIONS, MotionEpoch, MotionFilter, screen_calibration, validate_motion_metadata
+from .pan_policy import PanPolicy, validate_pan_inputs
 from .pan_servo import PAN_PIVOT_M, pan_enabled
 from .policy import Policy
 from .policy_parameters import PARAMS
@@ -22,12 +26,12 @@ class Capture:
     dyaw_rad) of the chassis axle midpoint in the previous chassis frame.
     Native motion may carry capture_sequence, tracking_epoch, clock_domain,
     camera_generation, estimator_generation, gravity_state and the optional
-    first_gravity_sequence marker. The direct binding can supply gravity_rig_m_s2.
+    first_gravity_sequence marker. The direct binding can supply gravity_rig_m_per_s2.
 
     acquisition_ns is in the clock_ns domain for detector deadlines. Set
     max_age_ns to None when no matched detector result arrived. exposure_ns
     and IMU timestamp_ns share the sensor clock. dt_s is the capture interval.
-    IMU samples carry angular_velocity_rad_s and specific_force_m_s2 in the
+    IMU samples carry angular_velocity_rad_per_s and specific_force_m_per_s2 in the
     neutral IMU axes, corrected for housing pan when applicable. Screened VIO
     requires rate_hz and base_from_imu in imu_calibration at the first capture.
     Supply the new calibration when either changes across a sensor generation.
@@ -50,6 +54,53 @@ class Capture:
     floor: dict | None = None
     pan_rad: float | None = None
     rgb_half_fov_rad: float | None = None
+
+    def validate(self, *, screened_vio, moving_camera, recovery, odometry_off):
+        """Check the adapter's value shapes before consuming the exposure or changing its scene."""
+        if type(self.sequence) is not int or self.sequence < 0:
+            raise ValueError("the capture needs a nonnegative integer acquisition sequence")
+        if type(self.acquisition_ns) is not int or type(self.exposure_ns) is not int:
+            raise ValueError("acquisition_ns and exposure_ns must be integer timestamps")
+        if self.max_age_ns is not None and (type(self.max_age_ns) is not int or self.max_age_ns < 0):
+            raise ValueError("max_age_ns must be a nonnegative duration or None")
+        if not isinstance(self.dt_s, Real) or not isfinite(self.dt_s) or self.dt_s <= 0:
+            raise ValueError("dt_s must be finite and positive")
+        points = np.asarray(self.observations)
+        if (points.dtype.kind not in "fiu" or
+                (points.shape != (0,) and (points.ndim != 2 or points.shape[1] != 2)) or
+                not np.all(np.isfinite(points))):
+            raise ValueError("observations must contain finite (forward, left) pairs in metres")
+        if not isinstance(self.motion, Mapping) or type(self.motion.get("valid")) is not bool:
+            raise ValueError("motion needs a boolean valid field")
+        if self.motion["valid"]:
+            delta = np.asarray(self.motion.get("delta"))
+            if odometry_off or delta.shape != (3,) or delta.dtype.kind not in "fiu":
+                raise ValueError("valid motion requires enabled odometry and a numeric three-axis delta")
+        if moving_camera:
+            validate_pan_inputs(self.dt_s, self.pan_rad, self.rgb_half_fov_rad)
+        if screened_vio:
+            self._validate_imu_samples(recovery)
+        if recovery:
+            if not isinstance(self.floor, Mapping) or type(self.floor.get("grounded")) is not bool:
+                raise ValueError("automatic recovery needs the floor's grounded state")
+            height = self.floor.get("height_error_m")
+            if ("height_error_m" not in self.floor or
+                    not (height is None and not self.floor["grounded"] or isinstance(height, Real) and isfinite(height))):
+                raise ValueError("automatic recovery needs a finite measured height or an ungrounded unknown height")
+
+    def _validate_imu_samples(self, recovery):
+        # Bad sample coverage or a nonfinite measured rate belongs to the motion screen.
+        # Malformed messages cannot be integrated and must be fixed by the adapter.
+        if not isinstance(self.imu_samples, Sequence):
+            raise ValueError("imu_samples must be an ordered sequence of samples")
+        fields = ("angular_velocity_rad_per_s", "specific_force_m_per_s2") if recovery else ("angular_velocity_rad_per_s",)
+        for sample in self.imu_samples:
+            if not isinstance(sample, Mapping) or type(sample.get("timestamp_ns")) is not int:
+                raise ValueError("each IMU sample needs an integer timestamp_ns")
+            for field in fields:
+                vector = np.asarray(sample.get(field))
+                if vector.shape != (3,) or vector.dtype.kind not in "fiu":
+                    raise ValueError(f"each IMU sample needs three numeric components for {field}")
 
 
 @dataclass(frozen=True)
@@ -103,7 +154,7 @@ class PolicySession:
         self._epoch = MotionEpoch()
         self._first_gravity_sequence = None
         self._imu_rate_hz = None
-        self.previous_command = dict(speed_m_s=0., steering_rad=0.)
+        self.previous_command = dict(speed_m_per_s=0., steering_rad=0.)
 
     def _reset_scene(self):
         self.planner = self._planner_factory()
@@ -133,7 +184,7 @@ class PolicySession:
             self._reset_scene()
 
         screening_ns = self._clock_ns()
-        fresh = capture.max_age_ns is not None and screening_ns - capture.acquisition_ns <= capture.max_age_ns
+        fresh = detection_is_fresh(screening_ns - capture.acquisition_ns, capture.max_age_ns)
         motion = self.motion_filter.update(
             capture.motion, capture.exposure_ns, self.previous_command, capture.imu_samples,
             capture.observations if fresh else [], sequence=capture.sequence)
@@ -142,25 +193,21 @@ class PolicySession:
 
     def step(self, capture: Capture) -> SessionResult:
         """Process one exposure. Send output.command, including any final deadline hold."""
-        if capture.sequence is None:
-            raise ValueError("the capture requires its acquisition sequence")
-        if self.pan is not None and (capture.pan_rad is None or capture.rgb_half_fov_rad is None):
-            raise ValueError("camera pan needs pan_rad and rgb_half_fov_rad for this exposure")
-        if self.auto_recover and capture.floor is None:
-            raise ValueError("automatic recovery needs a floor estimate for each capture")
         screen = self.motion_input == "native" and self.odometry_mode == "vio" and self.vio_motion != "raw"
-        if screen and self.motion_filter is None and capture.imu_calibration is None:
-            raise ValueError("the first native screened VIO capture needs imu_calibration")
+        capture.validate(screened_vio=screen, moving_camera=self.pan is not None, recovery=self.auto_recover,
+                         odometry_off=self.odometry_mode == "off")
         motion = capture.motion
         before = self._epoch.identity
         candidate, epoch_changed = self._epoch.proposed(motion)
         if self.motion_input == "screened" and motion.get("epoch_changed"):
             epoch_changed = True
         previous_sequence = self.previous_command.get("sequence")
-        previous_gravity = self.motion_filter.gravity_first_capture if self.motion_filter else self._first_gravity_sequence
+        previous_gravity = self.motion_filter.first_gravity_sequence if self.motion_filter else self._first_gravity_sequence
         validate_motion_metadata(motion, capture.sequence,
                                  previous_sequence=None if epoch_changed else previous_sequence,
                                  previous_gravity=None if epoch_changed else previous_gravity)
+        if screen and (self.motion_filter is None or epoch_changed and capture.imu_calibration is not None):
+            screen_calibration(capture.dt_s, capture.imu_calibration)
         self._epoch = candidate
         if epoch_changed or motion.get("first_gravity_sequence") is not None:
             self._first_gravity_sequence = motion.get("first_gravity_sequence")
@@ -174,21 +221,25 @@ class PolicySession:
             motion = dict(motion, valid=False, delta=None, source="stop",
                           reason="odometry_epoch_changed", epoch_changed=True)
         delta = motion["delta"] if motion["valid"] else None
-        observations = [] if self.recovery is not None and not motion["fresh_cones"] else capture.observations
         policy_start_ns = self._clock_ns()
-        uncompensated_speed = self.previous_command["speed_m_s"] if self.odometry_mode == "off" and not epoch_changed else None
+        fresh = detection_is_fresh(policy_start_ns - capture.acquisition_ns, capture.max_age_ns)
+        if screen:
+            fresh = fresh and motion["fresh_cones"]
+        observations = capture.observations if fresh else ()
+        uncompensated_speed = self.previous_command["speed_m_per_s"] if self.odometry_mode == "off" and not epoch_changed else None
         decision = self.planner.step(
             delta=delta, observations=observations, dt=capture.dt_s,
-            uncompensated_speed_m_s=uncompensated_speed)
+            uncompensated_speed_m_per_s=uncompensated_speed)
         policy_end_ns = self._clock_ns()
         pan_inputs = (dict(dt_s=capture.dt_s, pan_rad=capture.pan_rad, rgb_half_fov_rad=capture.rgb_half_fov_rad,
                            pivot_xy=PAN_PIVOT_M[:2], ego_delta=delta) if self.pan is not None else None)
         output = finalize_command(
             capture.sequence, decision, motion, odometry_mode=self.odometry_mode,
-            detector_age_ns=lambda: self._clock_ns() - capture.acquisition_ns, max_age_ns=capture.max_age_ns,
-            pan=self.pan, pan_inputs=pan_inputs, recovery=self.recovery, point_count=len(capture.observations))
+            detector_age_ns=lambda: self._clock_ns() - capture.acquisition_ns,
+            max_age_ns=capture.max_age_ns if fresh else None,
+            pan=self.pan, pan_inputs=pan_inputs, recovery=self.recovery, point_count=len(observations))
         self.pan = output.pan
-        if output.command["speed_m_s"] == 0. and getattr(self.planner, "continuation_enabled", False):
+        if output.command["speed_m_per_s"] == 0. and getattr(self.planner, "continuation_enabled", False):
             self.planner.supported_path = None
         self.previous_command = output.command.copy()
         return SessionResult(decision, motion, output, policy_start_ns, policy_end_ns)

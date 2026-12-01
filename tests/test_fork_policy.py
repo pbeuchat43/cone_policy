@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from cone_policy.policy import Policy, Track
+from cone_policy.policy import Policy, ConeEstimate
 
 
 class ForkPolicy(unittest.TestCase):
@@ -18,20 +18,20 @@ class ForkPolicy(unittest.TestCase):
                      (58,3.181,-.233,0), (59,3.416,.738,0), (60,3.590,-1.292,0)]
         for sign in (-1,1):
             policy = Policy()
-            policy.tracks = [Track(i,np.array([x,sign*y]),np.eye(2)*.001,hits=4,unseen=age)
+            policy.cone_estimates = [ConeEstimate(i,np.array([x,sign*y]),np.eye(2)*.001,observation_count=4,unseen=age)
                              for i,x,y,age in landmarks]
-            policy.next_id = 61
+            policy.next_cone_id = 61
             policy.remembered_width = 1.6434
             policy.sides = {47:sign, 50:sign, 51:-sign, 52:-sign}
             observations = [(x,sign*y) for _,x,y,age in landmarks if age==0]
             decision = policy.step((0,0,0),observations,dt=1/30)
             self.assertEqual(decision['path_mode'],'bilateral_delaunay')
             self.assertEqual(decision['gate_search'],'unified')
-            positions = {t.id:t.mean for t in policy.tracks}
+            positions = {t.cone_id:t.mean for t in policy.cone_estimates}
             self.assertTrue(any(np.linalg.norm(positions[a]-positions[b])>1.776
-                                for a,b in decision['gate_track_ids']))
+                                for a,b in decision['gate_cone_ids']))
             self.assertLess(abs(decision['target'][1]),.25)
-            gates = decision['gate_track_ids']
+            gates = decision['gate_cone_ids']
             # ID 58 is the first divider cone. Once selected, all far gates
             # in this capture join it to one outer row. Reflection preserves IDs.
             first_split = next(i for i,g in enumerate(gates) if 58 in g)

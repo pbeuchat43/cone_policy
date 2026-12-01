@@ -6,7 +6,7 @@ import math
 from .policy_parameters import PARAMS
 
 PAN_LIMIT_RAD = math.radians(PARAMS.pan.limit_deg)
-PAN_RATE_RAD_S = PARAMS.pan.servo_rate_rpm * math.tau / 60.
+PAN_RATE_RAD_PER_S = PARAMS.pan.servo_rate_rpm * math.tau / 60.
 PAN_PIVOT_M = PARAMS.pan.pivot_xyz_m
 
 
@@ -18,10 +18,10 @@ def pan_enabled(rule, search_cycles):
 class PanServo:
     """Piecewise constant target and slew rate, starting centered and at rest."""
 
-    def __init__(self, rate_rad_s=PAN_RATE_RAD_S):
-        if not math.isfinite(rate_rad_s) or rate_rad_s <= 0.:
+    def __init__(self, rate_rad_per_s=PAN_RATE_RAD_PER_S):
+        if not math.isfinite(rate_rad_per_s) or rate_rad_per_s <= 0.:
             raise ValueError("Pan slew rate must be finite and positive")
-        self.rate_rad_s = rate_rad_s
+        self.rate_rad_per_s = rate_rad_per_s
         self._starts_ns = []
         self._angles = []
         self._targets = []
@@ -46,10 +46,10 @@ class PanServo:
         if i < 0:
             return 0., 0.
         delta = self._targets[i] - self._angles[i]
-        travel = (stamp_ns - self._starts_ns[i]) * 1e-9 * self.rate_rad_s
+        travel = (stamp_ns - self._starts_ns[i]) * 1e-9 * self.rate_rad_per_s
         if travel >= abs(delta):
             return self._targets[i], 0.
-        return self._angles[i] + math.copysign(travel, delta), math.copysign(self.rate_rad_s, delta)
+        return self._angles[i] + math.copysign(travel, delta), math.copysign(self.rate_rad_per_s, delta)
 
     def angle_at(self, stamp_ns):
         return self._state_at(stamp_ns)[0]
@@ -74,7 +74,7 @@ class PanServo:
                 break
             if start_ns < stamp:
                 yield stamp, angle
-            arrival = stamp + abs(target-angle)*1e9/self.rate_rad_s
+            arrival = stamp + abs(target-angle)*1e9/self.rate_rad_per_s
             next_stamp = self._starts_ns[i+1] if i+1 < len(self._starts_ns) else end_ns
             if max(stamp,start_ns) < arrival < min(next_stamp,end_ns):
                 yield arrival, target

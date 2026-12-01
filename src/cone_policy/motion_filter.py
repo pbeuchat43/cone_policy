@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Paul N. Beuchat. SPDX-License-Identifier: MIT
 """Screen native base-frame camera increments against independent causal motion evidence."""
 import math
+from collections.abc import Mapping
+from numbers import Real
 from statistics import median
 
 from .policy_parameters import PARAMS
@@ -42,7 +44,7 @@ def gyro_turn(samples, axis, start, end, max_gap_ns):
         stamp=sample['timestamp_ns']
         if not time<stamp<=end or stamp-time>max_gap_ns:
             return None
-        rate=sum(a*v for a,v in zip(axis,sample['angular_velocity_rad_s']))
+        rate=sum(a*v for a,v in zip(axis,sample['angular_velocity_rad_per_s']))
         if not math.isfinite(rate):
             return None
         angle+=rate*(stamp-time)*1e-9
@@ -125,6 +127,28 @@ class MotionEpoch:
         return changed
 
 
+def screen_calibration(dt_s, calibration):
+    """Resolve the neutral vertical gyro projection and maximum IMU gap for an epoch."""
+    if not isinstance(dt_s, Real) or not 0 < dt_s <= MOTION.max_capture_interval_s:
+        raise ValueError(f"Expected a positive capture period up to {MOTION.max_capture_interval_s:g} s")
+    if not isinstance(calibration, Mapping):
+        raise ValueError("screened VIO needs imu_calibration")
+    rate_hz = calibration.get("rate_hz")
+    if not isinstance(rate_hz, Real) or not math.isfinite(rate_hz) or rate_hz <= 0.:
+        raise ValueError("imu_calibration.rate_hz must be finite and positive")
+    transform = calibration.get("base_from_imu")
+    try:
+        size = len(transform)
+        valid = size in (3, 4) and all(
+            len(row) == size and all(isinstance(value, Real) and math.isfinite(value) for value in row)
+            for row in transform)
+    except TypeError:
+        valid = False
+    if not valid:
+        raise ValueError("imu_calibration.base_from_imu requires a finite rotation or homogeneous transform")
+    return tuple(transform[2][:3]), MOTION.max_imu_gap_periods * 1e9 / rate_hz
+
+
 class MotionFilter:
     """One instance per drive. A hard stop remains latched until operator restart."""
     def __init__(self, dt, calibration, *, mode='screened-legacy'):
@@ -133,20 +157,17 @@ class MotionFilter:
             raise ValueError(f"Unknown motion screen {mode}")
         self.mode = mode
         self.epoch = MotionEpoch()
-        self.capture_index = 0
+        self.capture_sequence = 0
         self._has_capture = False
         self._explicit_gravity_contract = False
-        self.gravity_first_capture = None
+        self.first_gravity_sequence = None
         self.mask_next_gravity_interval = False
         self.configure(dt, calibration)
         self.reanchor()
 
     def configure(self, dt, calibration):
         """Apply a capture period and neutral IMU calibration for a new sensor generation."""
-        if not 0 < dt <= MOTION.max_capture_interval_s:
-            raise ValueError(f"Expected a finite positive capture period up to {MOTION.max_capture_interval_s:g} s")
-        axis = calibration['base_from_imu'][2][:3]
-        max_gap = MOTION.max_imu_gap_periods*1e9/calibration['rate_hz']
+        axis, max_gap = screen_calibration(dt, calibration)
         self.dt, self.axis, self.max_gyro_gap_ns = dt, axis, max_gap
 
     def reanchor(self):
@@ -162,56 +183,56 @@ class MotionFilter:
     def _gravity_handoff(self, raw, sequence):
         # A known g only disqualifies the increment that ends at acquisition g+1.
         # A dropped or late delivery does not transfer this decision to another frame.
-        due = (self.gravity_first_capture is not None and sequence == self.gravity_first_capture + 1
+        due = (self.first_gravity_sequence is not None and sequence == self.first_gravity_sequence + 1
                and self.mask_next_gravity_interval)
-        gravity = raw.get('gravity_rig_m_s2')
+        gravity = raw.get('gravity_rig_m_per_s2')
         if any(key in raw for key in ('gravity_state', 'first_gravity_sequence', 'capture_sequence', 'tracking_epoch')):
             self._explicit_gravity_contract = True
         if not self._explicit_gravity_contract and (raw.get('native_tracker_restarted') or
-                ('gravity_rig_m_s2' in raw and gravity is None and not raw['valid']
+                ('gravity_rig_m_per_s2' in raw and gravity is None and not raw['valid']
                  and raw.get('reason') == 'tracking_lost')):
-            self.gravity_first_capture = None
+            self.first_gravity_sequence = None
         first = raw.get('first_gravity_sequence')
-        if self.gravity_first_capture is None:
+        if self.first_gravity_sequence is None:
             if first is not None:
-                self.gravity_first_capture = first
+                self.first_gravity_sequence = first
                 # Delivery at g+1 is still in time to screen this increment.
                 due = due or sequence == first + 1
             elif not self._explicit_gravity_contract and gravity is not None:
                 # The original direct binding reports the gravity vector capture by capture.
-                self.gravity_first_capture = sequence
-        self.mask_next_gravity_interval = self.gravity_first_capture == sequence
+                self.first_gravity_sequence = sequence
+        self.mask_next_gravity_interval = self.first_gravity_sequence == sequence
         return due
 
     def update(self, raw, stamp, command, samples, points, *, sequence=None):
         """Screen one increment. Pass the exposure sequence when delivery may skip captures."""
         if sequence is None and raw.get('capture_sequence') is None:
-            sequence = self.capture_index + 1
+            sequence = self.capture_sequence + 1
         candidate, epoch_changed = self.epoch.proposed(raw)
         current = validate_motion_metadata(
-            raw, sequence, previous_sequence=self.capture_index if self._has_capture and not epoch_changed else None,
-            previous_gravity=None if epoch_changed else self.gravity_first_capture)
+            raw, sequence, previous_sequence=self.capture_sequence if self._has_capture and not epoch_changed else None,
+            previous_gravity=None if epoch_changed else self.first_gravity_sequence)
         self.epoch = candidate
-        self.capture_index = current
+        self.capture_sequence = current
         self._has_capture = True
         if epoch_changed:
             # A new native coordinate system cannot provide an increment from the old one.
             was_latched = self.latched
             self.reanchor()
             self.latched = was_latched
-            self.gravity_first_capture = None
+            self.first_gravity_sequence = None
             self.mask_next_gravity_interval = False
             self._explicit_gravity_contract = False
         prev,self.points=self.points,points
         old,self.stamp=self.stamp,stamp
         result=dict(valid=False,delta=None,source="stop",reason="awaiting_anchor",
-                    prior_command=[command['speed_m_s'],command['steering_rad']],stamp_ns=stamp,
+                    prior_command=[command['speed_m_per_s'],command['steering_rad']],stamp_ns=stamp,
                     prior_delta=None,cone_pairs=[],cone_delta=None,cone_residual_m=None)
         combined = self.mode == 'screened'
         mandatory = False
         if combined:
-            mandatory = self._gravity_handoff(raw, self.capture_index)
-            result.update(capture_index=self.capture_index, gravity_first_capture=self.gravity_first_capture,
+            mandatory = self._gravity_handoff(raw, self.capture_sequence)
+            result.update(capture_sequence=self.capture_sequence, first_gravity_sequence=self.first_gravity_sequence,
                           rejection_rule='gravity_g_plus_1' if mandatory else None)
         if epoch_changed:
             result['epoch_changed'] = True
@@ -235,15 +256,15 @@ class MotionFilter:
             self.latched=True
             return finish('stop','invalid_gyro_interval')
         target,steer=result['prior_command']
-        dv=max(-PARAMS.vehicle.brake_m_s2*dt,min(PARAMS.vehicle.accel_m_s2*dt,target-self.speed))
+        dv=max(-PARAMS.vehicle.brake_m_per_s2*dt,min(PARAMS.vehicle.accel_m_per_s2*dt,target-self.speed))
         distance=(self.speed+.5*dv)*dt
         prior=base_delta(distance,yaw)
         result.update(prior_delta=prior,command_turn_rad=distance*math.tan(steer)/WHEELBASE_M)
         d=raw['delta'] if raw['valid'] else None
         finite=d is not None and len(d)==3 and all(map(math.isfinite,d))
         displacement_tol=(MOTION.native_position_base_m + MOTION.native_position_travel_gain*abs(distance)
-                          + MOTION.native_position_time_gain_m_s2*dt*dt)
-        yaw_tol=MOTION.native_yaw_base_rad + MOTION.native_yaw_rate_rad_s*dt + MOTION.native_yaw_turn_gain*abs(yaw)
+                          + MOTION.native_position_time_gain_m_per_s2*dt*dt)
+        yaw_tol=MOTION.native_yaw_base_rad + MOTION.native_yaw_rate_rad_per_s*dt + MOTION.native_yaw_turn_gain*abs(yaw)
         credible=bool(finite and math.dist(d[:2],prior[:2])<=displacement_tol and abs(d[2]-yaw)<=yaw_tol)
         # A command is a target, not measured motion. Abrupt but real motions can be
         # retained when independent raw depth matches and the gyro corroborate them.
@@ -259,51 +280,55 @@ class MotionFilter:
                 credible=True
         observed=result['cone_delta']
         bridge_position_tol = MOTION.bridge_position_base_m + MOTION.bridge_position_travel_gain*abs(distance)
-        bridge_yaw_tol = (MOTION.bridge_yaw_base_rad + MOTION.bridge_yaw_rate_rad_s*dt
+        bridge_yaw_tol = (MOTION.bridge_yaw_base_rad + MOTION.bridge_yaw_rate_rad_per_s*dt
                           + MOTION.bridge_yaw_turn_gain*abs(result['command_turn_rad']))
         supported=(observed is not None and math.dist(prior[:2],observed[:2]) <= bridge_position_tol
                    and abs(yaw-result['command_turn_rad']) <= bridge_yaw_tol)
-        delivered=None
+        bridge_in_budget = False
         if supported:
-            scale=min(1.,MOTION.bridge_correction_limit_m/max(1e-12,math.dist(prior[:2],observed[:2])))
-            delivered=[prior[i]+scale*(observed[i]-prior[i]) for i in (0,1)]+[yaw]
-        ordinary_native=credible and (self.bridge_steps==0 or self.confirmations+1>=CONFIRMATIONS)
+            correction = math.dist(prior[:2], observed[:2])
+            scale = min(1., MOTION.bridge_correction_limit_m / max(1e-12, correction))
+            delivered = [prior[i] + scale*(observed[i]-prior[i]) for i in (0, 1)] + [yaw]
+            next_bridge_steps = self.bridge_steps + 1
+            next_bridge_s = self.bridge_s + dt
+            next_bridge_m = self.bridge_m + math.hypot(*delivered[:2])
+            bridge_in_budget = (next_bridge_steps <= MAX_BRIDGE_STEPS and next_bridge_s <= MAX_BRIDGE_S
+                                and next_bridge_m <= MAX_BRIDGE_TRAVEL_M)
+
+        native_confirmed = credible and (self.bridge_steps == 0 or self.confirmations + 1 >= CONFIRMATIONS)
         if mandatory:
-            credible=False
-        elif (reverse_probe and ordinary_native and self.anchored and supported
-              and rear_signed_speed(observed,1.) > MOTION.forward_direction_min_m
-              and self.bridge_steps+1<=MAX_BRIDGE_STEPS and self.bridge_s+dt<=MAX_BRIDGE_S
-              and self.bridge_m+math.hypot(*delivered[:2])<=MAX_BRIDGE_TRAVEL_M):
-            # Optional rejection may never force an otherwise supported native update to stop.
-            credible=False
-            result['rejection_rule']='forward_direction_conflict'
+            credible = False
+        elif (reverse_probe and native_confirmed and self.anchored and bridge_in_budget
+              and rear_signed_speed(observed, 1.) > MOTION.forward_direction_min_m):
+            # An optional rejection requires a bridge that can actually deliver this interval.
+            credible = False
+            result['rejection_rule'] = 'forward_direction_conflict'
+
         if not self.anchored and not credible:
-            return finish('stop','awaiting_anchor')
+            return finish('stop', 'awaiting_anchor')
         if credible:
-            self.anchored=True
-            self.confirmations+=1
+            self.anchored = True
+            self.confirmations = min(self.confirmations + 1, CONFIRMATIONS)
+            if native_confirmed:
+                self.bridge_steps = 0
+                self.bridge_s = self.bridge_m = 0.
+                self._update_speed(rear_signed_speed(d, dt), dt)
+                return finish('native', 'consistent_native', list(d))
         else:
-            self.confirmations=0
-        if credible and (self.bridge_steps==0 or self.confirmations>=CONFIRMATIONS):
-            self.bridge_steps=0
-            self.bridge_s=self.bridge_m=0.
-            speed=rear_signed_speed(d,dt)
-            self._update_speed(speed, dt)
-            self.confirmations=min(self.confirmations,CONFIRMATIONS)
-            return finish('native','consistent_native',list(d))
+            self.confirmations = 0
+
         if not supported:
-            self.latched=True
-            return finish('stop','insufficient_recovery_support')
-        self.bridge_steps+=1
-        self.bridge_s+=dt
-        self.bridge_m+=math.hypot(*delivered[:2])
-        if (self.bridge_steps>MAX_BRIDGE_STEPS or self.bridge_s>MAX_BRIDGE_S or self.bridge_m>MAX_BRIDGE_TRAVEL_M):
-            self.latched=True
-            return finish('stop','recovery_budget_exhausted')
-        self._update_speed(rear_signed_speed(delivered,dt), dt)
+            self.latched = True
+            return finish('stop', 'insufficient_recovery_support')
+        # Keep the attempted interval in the diagnostics when it exhausts the budget.
+        self.bridge_steps, self.bridge_s, self.bridge_m = next_bridge_steps, next_bridge_s, next_bridge_m
+        if not bridge_in_budget:
+            self.latched = True
+            return finish('stop', 'recovery_budget_exhausted')
+        self._update_speed(rear_signed_speed(delivered, dt), dt)
         return finish('cone_gyro','confirming_native' if credible else 'native_inconsistent',delivered)
 
     def _update_speed(self, speed, dt):
-        limit = MOTION.speed_update_accel_limit_m_s2*dt
+        limit = MOTION.speed_update_accel_limit_m_per_s2*dt
         correction = max(-limit, min(limit, speed-self.speed))
         self.speed = max(0., self.speed + MOTION.speed_update_weight*correction)

@@ -53,33 +53,34 @@ def _local_frame(path, stations, s):
 def _inside_candidates(decision, path, stations, station, side):
     """Yield selected inner cones and their transverse gate widths, if measured."""
     radius = PARAMS.pan.boundary_support_radius_m
-    tracks = {t["id"]: t for t in decision.get("tracks", ())}
+    cone_estimates = {estimate["cone_id"]: estimate for estimate in decision.get("cone_estimates", ())}
     if decision.get("path_mode") == "bilateral_delaunay":
-        for i, (u, v) in enumerate(decision.get("gate_track_ids", ()), 1):
-            if i >= len(path) or abs(stations[i]-station) > radius or u not in tracks or v not in tracks:
+        for i, (u, v) in enumerate(decision.get("gate_cone_ids", ()), 1):
+            if i >= len(path) or abs(stations[i]-station) > radius or u not in cone_estimates or v not in cone_estimates:
                 continue
             # Classify the gate's two endpoints using the planner's local travel direction.
             x, y = path[i-1]
             ex, ey = path[min(i+1, len(path)-1)]
             dx, dy = ex-x, ey-y
-            ax, ay = tracks[u]["xy"]
-            bx, by = tracks[v]["xy"]
+            ax, ay = cone_estimates[u]["xy"]
+            bx, by = cone_estimates[v]["xy"]
             across = dx*(ay-by) - dy*(ax-bx)
             if across:
-                inner = tracks[u if side*across > 0. else v]
+                inner = cone_estimates[u if side*across > 0. else v]
                 yield inner, (ax-bx, ay-by)
     elif (decision.get("path_mode") == "single_boundary"
           and decision.get("boundary_side") == ("left" if side > 0 else "right")):
         centers = decision.get("inferred_centers", ())
-        for i, track_id in enumerate(decision.get("boundary_track_ids", ())):
-            track = tracks.get(track_id)
-            if track is None or track["hits"] < PARAMS.tracking.confirmed_hits:
+        for i, cone_id in enumerate(decision.get("boundary_cone_ids", ())):
+            cone_estimate = cone_estimates.get(cone_id)
+            if (cone_estimate is None
+                    or cone_estimate["observation_count"] < PARAMS.cone_estimation.min_confirmed_observation_count):
                 continue
-            # The row fitter supplies one inferred center per selected track, including
+            # The row fitter supplies one inferred center per selected cone estimate, including
             # any centers behind the rear axle that it omitted from the driving path.
-            center = centers[i] if i < len(centers) else track["xy"]
+            center = centers[i] if i < len(centers) else cone_estimate["xy"]
             if abs(_nearest_station(path, stations, center)-station) <= radius:
-                yield track, None
+                yield cone_estimate, None
 
 
 def _offset_cap(decision, path, stations, station, target, tangent, curvature):
@@ -93,10 +94,10 @@ def _offset_cap(decision, path, stations, station, target, tangent, curvature):
     if curvature:
         side = 1 if curvature > 0. else -1
         tx, ty = tangent
-        for track, edge in _inside_candidates(decision, path, stations, station, side):
-            if not 0. <= track["unseen_s"] <= PARAMS.row_evidence.fresh_age_s:
+        for cone_estimate, edge in _inside_candidates(decision, path, stations, station, side):
+            if not 0. <= cone_estimate["unseen_s"] <= PARAMS.row_evidence.fresh_age_s:
                 continue
-            dx, dy = track["xy"][0]-target[0], track["xy"][1]-target[1]
+            dx, dy = cone_estimate["xy"][0]-target[0], cone_estimate["xy"][1]-target[1]
             # Choose the cone closest along travel to the normal cross-section at the
             # target. On a skewed gate the Euclidean cone range overstates the width.
             distance = abs(dx*tx + dy*ty)
@@ -106,7 +107,7 @@ def _offset_cap(decision, path, stations, station, target, tangent, curvature):
             full_width = abs(tx*edge[1]-ty*edge[0]) if edge else 2*inward
             limit = min(inward, fraction*full_width)
             if (distance, limit) < (best_distance, cap):
-                selected_id, best_distance, cap = track["id"], distance, limit
+                selected_id, best_distance, cap = cone_estimate["cone_id"], distance, limit
                 source = "gate" if edge else "row"
     return cap, source, selected_id
 
@@ -158,7 +159,7 @@ def pursuit_gaze(decision, ego_delta, pivot_xy):
     info = dict(pursuit_target_xy=list(wheel_target), preview_target_xy=list(target),
                 preview_requested_radius_m=requested, preview_actual_radius_m=math.dist(rear, target),
                 preview_target_source=target_source, tangent_xy=list(tangent), curvature_per_m=curvature,
-                lateral_offset_m=offset, offset_cap_m=cap, cap_source=source, boundary_track_id=cone,
+                lateral_offset_m=offset, offset_cap_m=cap, cap_source=source, boundary_cone_id=cone,
                 offset_target_xy=offset_target, predicted_target_xy=[x, y], prediction_applied=predict)
     dx = x-pivot_xy[0]
     return (math.atan2(y-pivot_xy[1], dx) if dx > PARAMS.pan.min_forward_m else None), info

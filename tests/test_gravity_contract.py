@@ -13,11 +13,11 @@ class StationaryDrive:
 
     def frame(self, sequence, dx=0., **metadata):
         points = [(0.5, -0.6), (1.5, -0.6), (0.5, 0.6), (1.5, 0.6)]
-        samples = [dict(timestamp_ns=self.stamp + offset, angular_velocity_rad_s=[0., 0., 0.])
+        samples = [dict(timestamp_ns=self.stamp + offset, angular_velocity_rad_per_s=[0., 0., 0.])
                    for offset in range(5_000_000, 33_333_334, 5_000_000)]
         stamp = self.stamp + 33_333_333
         result = self.screen.update(dict(valid=True, delta=[dx, 0., 0.], **metadata), stamp,
-                                    dict(speed_m_s=0., steering_rad=0.), samples, points,
+                                    dict(speed_m_per_s=0., steering_rad=0.), samples, points,
                                     sequence=sequence)
         self.stamp = stamp
         return result
@@ -32,7 +32,7 @@ class GravityContractTests(unittest.TestCase):
                 drive.frame(101, gravity_state="unknown")
                 self.assertEqual(drive.frame(102, first_gravity_sequence=102)["source"], "native")
                 due = drive.frame(103, dx=dx, gravity_state="unknown")
-                self.assertEqual((due["gravity_first_capture"], due["rejection_rule"], due["source"]),
+                self.assertEqual((due["first_gravity_sequence"], due["rejection_rule"], due["source"]),
                                  (102, "gravity_g_plus_1", "cone_gyro"))
                 self.assertIsNone(drive.frame(104, first_gravity_sequence=102)["rejection_rule"])
                 self.assertEqual(drive.frame(105, first_gravity_sequence=102)["source"], "native")
@@ -41,8 +41,8 @@ class GravityContractTests(unittest.TestCase):
         drive = StationaryDrive()
         for seq, status in enumerate(["unknown", "available", "unavailable", "available"], 41):
             result = drive.frame(seq, gravity_state=status, first_gravity_sequence=None,
-                                 gravity_rig_m_s2=[0., 0., 9.8] if status == 'available' else None)
-            self.assertIsNone(result["gravity_first_capture"])
+                                 gravity_rig_m_per_s2=[0., 0., 9.8] if status == 'available' else None)
+            self.assertIsNone(result["first_gravity_sequence"])
             self.assertIsNone(result["rejection_rule"])
         self.assertEqual(result["source"], "native")
 
@@ -50,11 +50,11 @@ class GravityContractTests(unittest.TestCase):
         drive = StationaryDrive()
         drive.frame(None, capture_sequence=7, camera_generation="a")
         native = drive.frame(None, capture_sequence=8, first_gravity_sequence=8, camera_generation="a")
-        self.assertEqual(native["capture_index"], 8)
+        self.assertEqual(native["capture_sequence"], 8)
         with self.assertRaisesRegex(ValueError, "capture_sequence"):
             drive.frame(9, capture_sequence=8, camera_generation="b")
         due = drive.frame(9, capture_sequence=9, camera_generation="a")
-        self.assertEqual((due["capture_index"], due["rejection_rule"]), (9, "gravity_g_plus_1"))
+        self.assertEqual((due["capture_sequence"], due["rejection_rule"]), (9, "gravity_g_plus_1"))
 
     def test_late_marker_cannot_rescreen_a_processed_acquisition(self):
         drive = StationaryDrive()
@@ -75,14 +75,14 @@ class GravityContractTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 drive.frame(91, tracking_epoch=5, **invalid)
             self.assertEqual(drive.screen.epoch.identity, {})
-            self.assertEqual(drive.screen.capture_index, 90)
+            self.assertEqual(drive.screen.capture_sequence, 90)
         due = drive.frame(91, tracking_epoch=6)
         self.assertEqual(due['rejection_rule'], 'gravity_g_plus_1')
 
     def test_unknown_contract_does_not_use_an_unassociated_gravity_vector(self):
         drive = StationaryDrive()
         drive.frame(100, gravity_state="unknown")
-        self.assertIsNone(drive.frame(101, gravity_rig_m_s2=[0., 0., 9.8])["gravity_first_capture"])
+        self.assertIsNone(drive.frame(101, gravity_rig_m_per_s2=[0., 0., 9.8])["first_gravity_sequence"])
         self.assertIsNone(drive.frame(102)["rejection_rule"])
 
     def test_dropped_capture_and_delayed_report_do_not_move_the_mask(self):
@@ -107,7 +107,7 @@ class GravityContractTests(unittest.TestCase):
                 drive.frame(10, **{key: old})
                 drive.frame(11, first_gravity_sequence=11, **{key: old})
                 fresh = drive.frame(12, gravity_state="unknown", **{key: new})
-                self.assertIsNone(fresh["gravity_first_capture"])
+                self.assertIsNone(fresh["first_gravity_sequence"])
                 self.assertIsNone(fresh["rejection_rule"])
                 self.assertTrue(fresh["epoch_changed"])
                 self.assertEqual((fresh["valid"], fresh["reason"]), (False, "odometry_epoch_changed"))

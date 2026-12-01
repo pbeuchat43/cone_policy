@@ -14,8 +14,8 @@ def corner(sign=1):
                 path_mode="bilateral_delaunay", remembered_width_m=1.2)
 
 
-def track(track_id, xy, age=0., hits=3):
-    return dict(id=track_id, xy=xy, unseen_s=age, hits=hits)
+def cone_estimate(cone_id, xy, age=0., observation_count=3):
+    return dict(cone_id=cone_id, xy=xy, unseen_s=age, observation_count=observation_count)
 
 
 class PursuitGazeTests(unittest.TestCase):
@@ -45,12 +45,12 @@ class PursuitGazeTests(unittest.TestCase):
 
     def test_skewed_gate_caps_at_selected_inner_cones_normal_distance(self):
         decision = corner()
-        decision.update(gate_track_ids=[(42, 31), (31, 50)], tracks=[
-            track(31, (1.3, .16)), track(42, (.7, -.16)), track(50, (1.9, 1.04)),
-            track(99, (1., .01)),
+        decision.update(gate_cone_ids=[(42, 31), (31, 50)], cone_estimates=[
+            cone_estimate(31, (1.3, .16)), cone_estimate(42, (.7, -.16)), cone_estimate(50, (1.9, 1.04)),
+            cone_estimate(99, (1., .01)),
         ])
         bearing, info = pursuit_gaze(decision, None, (0., 0.))
-        self.assertEqual((info["cap_source"], info["boundary_track_id"]), ("gate", 31))
+        self.assertEqual((info["cap_source"], info["boundary_cone_id"]), ("gate", 31))
         self.assertAlmostEqual(info["offset_cap_m"], .16)
         self.assertAlmostEqual(bearing, math.atan2(.16, 1.))
 
@@ -58,42 +58,42 @@ class PursuitGazeTests(unittest.TestCase):
         # At this rising gate the inner cone is .40 m inside; half the width is .20.
         path = [(.4, .6), (1., 0.), (1.2, .2), (1.6, .6)]
         decision = dict(path=path, target=[1., 0.], path_mode="bilateral_delaunay",
-                        gate_track_ids=[(1, 2), (3, 4)], tracks=[
-                            track(1, (.8, .2), age=.8), track(2, (1.2, -.2)),
-                            track(3, (1.1, .40)), track(4, (1.30, 0.)),
+                        gate_cone_ids=[(1, 2), (3, 4)], cone_estimates=[
+                            cone_estimate(1, (.8, .2), age=.8), cone_estimate(2, (1.2, -.2)),
+                            cone_estimate(3, (1.1, .40)), cone_estimate(4, (1.30, 0.)),
                         ])
         _, info = pursuit_gaze(decision, None, (0., 0.))
-        self.assertEqual(info["boundary_track_id"], 3)
+        self.assertEqual(info["boundary_cone_id"], 3)
         self.assertAlmostEqual(info["lateral_offset_m"], .20)
         # Small zigzags of alternating gate midpoints put the fresh gate center
         # below the target's normal. The inner cone is .10 m inside, half-width .15.
         path = [(.6, .4), (.9, -.05), (1., 0.), (1.1, -.05), (1.4, .4)]
-        tracks = []
+        cone_estimates = []
         gates = []
         for i, (x, y) in enumerate(path[1:]):
             gates.append((2*i, 2*i+1))
             age = 0. if i == 2 else .8
-            tracks.extend([track(2*i, (x, y+.15), age=age), track(2*i+1, (x, y-.15), age=age)])
-        decision.update(path=path, gate_track_ids=gates, tracks=tracks)
+            cone_estimates.extend([cone_estimate(2*i, (x, y+.15), age=age), cone_estimate(2*i+1, (x, y-.15), age=age)])
+        decision.update(path=path, gate_cone_ids=gates, cone_estimates=cone_estimates)
         _, info = pursuit_gaze(decision, None, (0., 0.))
-        self.assertEqual(info["boundary_track_id"], 4)
+        self.assertEqual(info["boundary_cone_id"], 4)
         self.assertAlmostEqual(info["offset_cap_m"], .10)
 
     def test_row_selection_excludes_outer_stale_unconfirmed_and_remote_cones(self):
         decision = corner()
         decision.update(path_mode="single_boundary", boundary_side="left",
-                        boundary_track_ids=[1, 2, 3, 4], tracks=[
-                            track(1, (.95, .02), age=.5), track(2, (1., .03), hits=1),
-                            track(3, (1.3, .28)), track(4, (1.85, .01)), track(99, (1., .005)),
+                        boundary_cone_ids=[1, 2, 3, 4], cone_estimates=[
+                            cone_estimate(1, (.95, .02), age=.5), cone_estimate(2, (1., .03), observation_count=1),
+                            cone_estimate(3, (1.3, .28)), cone_estimate(4, (1.85, .01)), cone_estimate(99, (1., .005)),
                         ])
         bearing, info = pursuit_gaze(decision, None, (0., 0.))
-        self.assertEqual((info["cap_source"], info["boundary_track_id"]), ("row", 3))
+        self.assertEqual((info["cap_source"], info["boundary_cone_id"]), ("row", 3))
         self.assertAlmostEqual(bearing, math.atan2(.28, 1.))
-        for updates in (dict(boundary_side="right"), dict(boundary_track_ids=[1, 2, 4])):
+        for updates in (dict(boundary_side="right"), dict(boundary_cone_ids=[1, 2, 4])):
             _, info = pursuit_gaze(dict(decision, remembered_width_m=.8, **updates), None, (0., 0.))
             self.assertEqual(info["cap_source"], "remembered")
             self.assertAlmostEqual(info["lateral_offset_m"], .4)
-        _, info = pursuit_gaze(dict(decision, boundary_track_ids=[], remembered_width_m=None), None, (0., 0.))
+        _, info = pursuit_gaze(dict(decision, boundary_cone_ids=[], remembered_width_m=None), None, (0., 0.))
         self.assertEqual(info["cap_source"], "nominal")
         self.assertAlmostEqual(info["lateral_offset_m"], .6)
 
@@ -129,7 +129,7 @@ class PursuitGazeTests(unittest.TestCase):
         from cone_policy.policy import Policy
         cones = [(x+.1*side, side*.6) for x in (.5, 1., 1.5, 2., 2.5, 3.) for side in (-1, 1)]
         for dx, lookahead in ((0., .75), (.23, 1.60)):
-            decision = Policy(speed_m_s=3., adaptive=True).step((dx, 0., 0.), cones, dt=.1)
+            decision = Policy(speed_m_per_s=3., adaptive=True).step((dx, 0., 0.), cones, dt=.1)
             self.assertEqual(decision["lookahead_m"], lookahead)
             self.assertEqual(decision["state"], "driving")
             _, info = pursuit_gaze(decision, None, (0., 0.))
@@ -145,7 +145,7 @@ class ShippedCameraRadiusTests(unittest.TestCase):
         cones = [(x+.1*side, side*.6) for x in (.5, 1., 1.5, 2., 2.5, 3.) for side in (-1, 1)]
         for adaptive, dx, wheel_radius in ((False, 0., 1.), (True, 0., .75), (True, .23, 1.60)):
             with self.subTest(adaptive=adaptive, dx=dx):
-                decision = Policy(speed_m_s=3., adaptive=adaptive).step((dx, 0., 0.), cones, dt=.1)
+                decision = Policy(speed_m_per_s=3., adaptive=adaptive).step((dx, 0., 0.), cones, dt=.1)
                 self.assertEqual(decision["lookahead_m"], wheel_radius)
                 self.assertEqual(decision["state"], "driving")
                 _, info = pursuit_gaze(decision, None, (0., 0.))

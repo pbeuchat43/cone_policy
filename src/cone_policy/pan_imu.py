@@ -43,7 +43,7 @@ class ChassisIMU:
             dt = (stamp - previous)*1e-9
             if dt <= 0.:
                 raise ValueError("Non-increasing pan compensation gyro timestamp")
-            gyro = rotate_yaw((old_angle+angle)/2., self.rotation @ sample["angular_velocity_rad_s"])
+            gyro = rotate_yaw((old_angle+angle)/2., self.rotation @ sample["angular_velocity_rad_per_s"])
             gyro[2] -= (angle-old_angle)/dt
             self.gyro_stamp = stamp
 
@@ -57,10 +57,10 @@ class ChassisIMU:
                 mid = (end_angle + self.servo.angle_at(prior))/2.
                 x, y, _ = rotate_yaw(end_angle, self.lever)
                 velocity = self.servo.rate_at(accel_stamp)*np.array((-y, x, 0.))
-                force = rotate_yaw(mid, self.rotation @ sample["specific_force_m_s2"])
+                force = rotate_yaw(mid, self.rotation @ sample["specific_force_m_per_s2"])
                 force -= (velocity-self.accel_velocity)/elapsed
                 self.corrected_force = (self.rotation.T @ force).tolist()
                 self.accel_stamp, self.accel_velocity = accel_stamp, velocity
-            result.append(dict(sample, angular_velocity_rad_s=(self.rotation.T @ gyro).tolist(),
-                               specific_force_m_s2=self.corrected_force))
+            result.append(dict(sample, angular_velocity_rad_per_s=(self.rotation.T @ gyro).tolist(),
+                               specific_force_m_per_s2=self.corrected_force))
         return result

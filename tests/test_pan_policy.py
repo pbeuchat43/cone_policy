@@ -12,8 +12,8 @@ STRAIGHT = [(0., 0.), (1., 0.), (2., 0.)]
 FOV = math.radians(40)
 
 
-def decision(points=(), path=(), *, age=0., hits=3):
-    return {"tracks": [{"id": i, "xy": p, "hits": hits, "unseen_s": age}
+def decision(points=(), path=(), *, age=0., observation_count=3):
+    return {"cone_estimates": [{"cone_id": i, "xy": p, "observation_count": observation_count, "unseen_s": age}
                        for i, p in enumerate(points)],
             "state": "driving" if path else "stopped", "path": path,
             "target": path[1] if path else None, "lookahead_m": 1.}
@@ -56,13 +56,13 @@ class PanRulesTests(unittest.TestCase):
         right = settled("coverage", decision([(x, -y) for x,y in pts], STRAIGHT))[-1]
         self.assertGreater(left["command"], .25)
         self.assertAlmostEqual(right["command"], -left["command"], places=6)
-        self.assertEqual(left["scored_tracks"], 4)
+        self.assertEqual(left["scored_cone_estimate_count"], 4)
 
-    def test_symmetric_visible_rows_stay_centered_and_stale_tracks_expire(self):
+    def test_symmetric_visible_rows_stay_centered_and_stale_cone_estimates_expire(self):
         points = [(x, side*.60) for x in (1.3, 2., 2.7) for side in (-1,1)]
         self.assertEqual(settled("coverage", decision(points, STRAIGHT))[-1]["command"], 0.)
         out = settled("coverage", decision([(.7, 1.)], STRAIGHT, age=1.8))[-1]
-        self.assertEqual(out["scored_tracks"], 0)
+        self.assertEqual(out["scored_cone_estimate_count"], 0)
         self.assertEqual(out["command"], 0.)
 
     def test_all_rules_search_after_half_second_from_last_supported_exposure(self):
@@ -92,7 +92,7 @@ class PanRulesTests(unittest.TestCase):
         dt = .125
         dt_ns = 125_000_000
         policy = PanPolicy("hybrid")
-        servo = PanServo(rate_rad_s=math.radians(40))
+        servo = PanServo(rate_rad_per_s=math.radians(40))
         holds = []
         departures = []
         previous = None

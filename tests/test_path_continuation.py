@@ -30,8 +30,8 @@ class ContinuedGeometry(unittest.TestCase):
             self.assertEqual(got['path_mode'], 'path_continuation')
             np.testing.assert_allclose(got['path'][-1], np.array(last['path'][-1]) - [i*.01, 0.])
             self.assertAlmostEqual(got['continuation_age_s'], i*.05)
-            self.assertGreater(got['speed_m_s'], 0.)
-            self.assertLessEqual(got['speed_m_s'], .4)
+            self.assertGreater(got['speed_m_per_s'], 0.)
+            self.assertLessEqual(got['speed_m_per_s'], .4)
         self.assertEqual(car.step([0., 0., 0.], observations, .05)['state'], 'stopped')
         self.assertEqual(car.step([.01, 0., 0.], observations, .05)['state'], 'stopped')
 

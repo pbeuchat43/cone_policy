@@ -8,7 +8,6 @@ import tomllib
 
 DEFAULT_FILE = Path(__file__).with_suffix(".toml")
 PROFILE_ENV = "CONE_POLICY_PARAMETERS"
-LEGACY_PROFILE_ENV = "ROBOT_SIM_POLICY_PARAMETERS"
 
 
 # TOML distinguishes 1 from 1.0. The detector and array/range operations
@@ -16,19 +15,19 @@ LEGACY_PROFILE_ENV = "ROBOT_SIM_POLICY_PARAMETERS"
 # All other scalar settings are real-valued coefficients or measurements.
 _INTEGER_KEYS = frozenset("""
     search_cycles fps integration_rate_hz result_cache_depth pre_nms_limit max_detections min_valid_pixels
-    floor_min_box_px floor_samples_per_side floor_min_ring_samples track_confirm_hits
+    floor_min_box_px floor_samples_per_side floor_min_ring_samples cone_estimate_min_confirmed_observation_count
     bottom_crop_px_at_480 min_left_observations min_right_observations tracker_reset_gap_ns
     min_cone_pairs max_bridge_steps native_confirmations sample_columns sample_rows
     min_support_points fit_iterations min_fit_points ride_height_history_samples
     ride_height_history_ns ride_height_min_samples ride_height_min_span_ns return_history_ns
-    return_min_span_ns translation_window_ns min_path_points confirmed_hits min_path_gates
+    return_min_span_ns translation_window_ns min_path_points min_confirmed_observation_count min_path_gates
     min_fresh_per_side width_jump_min_anchors_per_side entrance_min_confirmed_per_side
     transition_min_anchors_per_side chains_per_endpoint min_chain_points min_fresh_points
     cold_min_fresh_points fit_window_points min_ahead_points rewarded_anchor_cap
 """.split())
 _STRING_KEYS = {"camera_model", "odometry", "vio_motion", "pan_rule", "offset_mode", "plant", "class_id"}
 _VECTOR_KEYS = {"pivot_xyz_m", "image_x_fraction", "image_y_fraction", "forward_range_m",
-                "slide_speed_range_m_s", "slide_yaw_rate_range_rad_s", "sweep_spacings_m"}
+                "slide_speed_range_m_per_s", "slide_yaw_rate_range_rad_per_s", "sweep_spacings_m"}
 
 
 def _number(value, name):
@@ -69,16 +68,16 @@ def _validate(p):
     # Structural requirements of the algorithms. Tunable scores and penalties may be zero.
     positive = (
         (p.capture, ("result_cache_depth", "result_poll_s", "discovery_poll_s")),
-        (p.vehicle, ("wheelbase_m", "brake_m_s2", "accel_m_s2", "integration_rate_hz")),
-        (p.pan, ("limit_deg", "servo_rate_rpm", "grid_max_step_deg", "track_decay_s",
-                 "visibility_rim_deg", "command_rate_deg_s", "command_filter_s", "curvature_sample_m")),
+        (p.vehicle, ("wheelbase_m", "brake_m_per_s2", "accel_m_per_s2", "integration_rate_hz")),
+        (p.pan, ("limit_deg", "servo_rate_rpm", "grid_max_step_deg", "cone_estimate_decay_s",
+                 "visibility_rim_deg", "command_rate_deg_per_s", "command_filter_s", "curvature_sample_m")),
         (p.pursuit, ("lookahead_m", "adaptive_min_lookahead_m")),
         (p.gates, ("min_width_m", "nominal_width_m", "min_step_m")),
         (p.boundary, ("fit_residual_scale_m", "chains_per_endpoint", "fixed_offset_m", "min_ahead_points")),
         (p.row_evidence, ("width_memory_time_s",)),
-        (p.continuation, ("max_duration_s", "max_speed_m_s", "max_sigma_m", "max_residual_m")),
+        (p.continuation, ("max_duration_s", "max_speed_m_per_s", "max_sigma_m", "max_residual_m")),
         (p.speed, ("preview_spacing_m", "curvature_floor_per_m")),
-        (p.tracking, ("observation_x_std_base_m", "observation_y_std_base_m")),
+        (p.cone_estimation, ("observation_x_std_base_m", "observation_y_std_base_m")),
         (p.ground, ("fit_iterations", "sample_rows", "sample_columns", "min_support_points", "min_fit_points")),
         (p.recovery, ("translation_window_ns", "ride_height_history_samples", "ride_height_min_samples")),
         (p.motion, ("native_confirmations", "capture_period_min_ratio", "max_imu_gap_periods")),
@@ -95,10 +94,10 @@ def _validate(p):
         (0.001 <= d.min_depth_m < d.max_depth_m <= 100, "detector optical depth range"),
         (1 <= d.min_valid_pixels <= 1920 * 1080, "detector.min_valid_pixels"),
         (10 <= d.max_frame_age_ms <= 2000, "detector.max_frame_age_ms"),
-        (min(p.speed.max_lateral_accel_m_s2, p.speed.horizon_brake_m_s2, p.speed.min_braking_distance_m,
-             p.speed.max_accel_m_s2) >= 0, "adaptive speed limits"),
+        (min(p.speed.max_lateral_accel_m_per_s2, p.speed.horizon_brake_m_per_s2, p.speed.min_braking_distance_m,
+             p.speed.max_accel_m_per_s2) >= 0, "adaptive speed limits"),
         (1 <= p.modes.fps <= 60 and p.modes.command_delay_ms >= 0, "modes capture timing"),
-        (0 < p.modes.cruise_speed_m_s <= p.vehicle.max_command_speed_m_s, "modes.cruise_speed_m_s"),
+        (0 < p.modes.cruise_speed_m_per_s <= p.vehicle.max_command_speed_m_per_s, "modes.cruise_speed_m_per_s"),
         (p.modes.pan_rule in ("fixed","preview","pursuit-preview","coverage","hybrid"), "modes.pan_rule"),
         (p.modes.offset_mode in ("fixed","remembered"), "modes.offset_mode"),
         (p.modes.odometry in ("vo","vio","off"), "modes.odometry"),
@@ -129,7 +128,7 @@ def _validate(p):
     for pair in (p.ground.image_x_fraction, p.ground.image_y_fraction):
         if len(pair) != 2 or not 0 <= pair[0] < pair[1] < 1:
             raise ValueError("ground image fractions require two increasing values in [0, 1)")
-    for pair in (p.ground.forward_range_m, p.recovery.slide_speed_range_m_s, p.recovery.slide_yaw_rate_range_rad_s):
+    for pair in (p.ground.forward_range_m, p.recovery.slide_speed_range_m_per_s, p.recovery.slide_yaw_rate_range_rad_per_s):
         if len(pair) != 2 or not pair[0] < pair[1]:
             raise ValueError("Ground and slide ranges require two increasing values")
 
@@ -145,7 +144,7 @@ def load_parameters(contents, defaults):
     if isinstance(boundary, dict) and "max_target_lateral_fraction" not in schema["boundary"]:
         boundary.pop("max_target_lateral_fraction", None)
     # Migrate only exact former pan schemas so misspellings still fail.
-    obsolete = {"search_direction_deadband_deg", "search_rate_deg_s", "search_amplitude_deg"}
+    obsolete = {"search_direction_deadband_deg", "search_rate_deg_per_s", "search_amplitude_deg"}
     introduced = {"search_cycles", "search_hold_s", "curvature_gain_m2", "curvature_sample_m",
                   "boundary_support_radius_m", "max_lateral_width_fraction"}
     old_pan = selected.get("pan")
@@ -168,6 +167,6 @@ def load_parameters(contents, defaults):
     return parameters
 
 
-PARAMETER_FILE = Path(os.environ.get(PROFILE_ENV, os.environ.get(LEGACY_PROFILE_ENV, DEFAULT_FILE))).expanduser().resolve()
+PARAMETER_FILE = Path(os.environ.get(PROFILE_ENV, DEFAULT_FILE)).expanduser().resolve()
 PARAMETER_BYTES = PARAMETER_FILE.read_bytes()
 PARAMS = load_parameters(PARAMETER_BYTES, PARAMETER_BYTES if PARAMETER_FILE == DEFAULT_FILE else DEFAULT_FILE.read_bytes())

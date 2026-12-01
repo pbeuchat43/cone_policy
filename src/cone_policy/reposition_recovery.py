@@ -162,7 +162,7 @@ class RepositionRecovery:
             yaw+=turn
         displacement=math.hypot(x,y)
         return (elapsed>=RECOVERY.translation_min_span_s
-                and displacement>max(RECOVERY.translation_min_travel_m, RECOVERY.translation_min_speed_m_s*elapsed))
+                and displacement>max(RECOVERY.translation_min_travel_m, RECOVERY.translation_min_speed_m_per_s*elapsed))
 
     def observe(self, stamp, raw, samples, floor):
         """Call before filtering this exposure. True starts a new local motion and path history."""
@@ -174,7 +174,7 @@ class RepositionRecovery:
         for s in samples:
             tick=s['timestamp_ns']
             sensors_ok=sensors_ok and (prior_tick is None or 0<tick-prior_tick<=self.max_imu_gap_ns) and tick<=stamp
-            sensors_ok=sensors_ok and all(map(math.isfinite, (*s['angular_velocity_rad_s'],*s['specific_force_m_s2'])))
+            sensors_ok=sensors_ok and all(map(math.isfinite, (*s['angular_velocity_rad_per_s'],*s['specific_force_m_per_s2'])))
             prior_tick=tick
         sensors_ok=sensors_ok and prior_tick is not None and stamp-prior_tick<=self.max_imu_gap_ns
         if not sensors_ok:
@@ -184,13 +184,13 @@ class RepositionRecovery:
         valid=raw.get('valid') and d is not None and len(d)==3 and all(map(math.isfinite,d)) and dt>0
         speed=math.hypot(*d[:2])/dt if valid else None
         yaw_rate=abs(d[2])/dt if valid else None
-        gyro=max((math.hypot(*s['angular_velocity_rad_s']) for s in samples),default=math.inf)
-        accel=max((abs(math.hypot(*s['specific_force_m_s2'])-9.80665) for s in samples),default=math.inf)
+        gyro=max((math.hypot(*s['angular_velocity_rad_per_s']) for s in samples),default=math.inf)
+        accel=max((abs(math.hypot(*s['specific_force_m_per_s2'])-9.80665) for s in samples),default=math.inf)
         parked=self.state in ('handling','reacquiring') or self.state=='waiting' and self.rested
         drifting=self._coherent_translation(stamp,dt,d if sensors_ok and valid and parked else None)
-        still=bool(valid and speed<=RECOVERY.still_max_speed_m_s and not drifting
-                   and yaw_rate<=RECOVERY.still_max_yaw_rate_rad_s and gyro<=RECOVERY.still_max_gyro_rad_s
-                   and accel<=RECOVERY.still_max_force_error_m_s2)
+        still=bool(valid and speed<=RECOVERY.still_max_speed_m_per_s and not drifting
+                   and yaw_rate<=RECOVERY.still_max_yaw_rate_rad_per_s and gyro<=RECOVERY.still_max_gyro_rad_per_s
+                   and accel<=RECOVERY.still_max_force_error_m_per_s2)
         grounded=floor['grounded']
         if sensors_ok and grounded and not self.relocated:
             if self.state in ('driving','ramping'):
@@ -208,8 +208,8 @@ class RepositionRecovery:
         self.elevated_since=(self.elevated_since if self.elevated_since is not None else stamp) if elevated else None
         elevated_long_enough=elevated and (stamp-self.elevated_since)*1.e-9>=RECOVERY.lift_min_duration_s
         self.lift_seen|=elevated_long_enough
-        min_speed,max_speed = RECOVERY.slide_speed_range_m_s
-        min_yaw,max_yaw = RECOVERY.slide_yaw_rate_range_rad_s
+        min_speed,max_speed = RECOVERY.slide_speed_range_m_per_s
+        min_yaw,max_yaw = RECOVERY.slide_yaw_rate_range_rad_per_s
         sliding=(self.state=='reacquiring' or self.state=='waiting' and self.rested) and valid and (
             min_speed<speed<max_speed or min_yaw<yaw_rate<max_yaw)
         fast_slide=self._external_slide(stamp,d if sliding else None)
@@ -238,12 +238,12 @@ class RepositionRecovery:
                 self.epoch+=1
                 reset=True
         self.record=dict(state=self.state,epoch=self.epoch,reset_state=reset,resume=False,
-                         floor=floor,raw_speed_m_s=speed,raw_yaw_rate_rad_s=yaw_rate,still=still,
+                         floor=floor,raw_speed_m_per_s=speed,raw_yaw_rate_rad_per_s=yaw_rate,still=still,
                          coherent_translation=drifting,
                          prehandling_floor_m=self.prehandling_floor,lift_seen=self.lift_seen,relocated=self.relocated,
                          ride_height_returned=height_returned,
                          stable_s=quiet,sensor_interval_ok=sensors_ok,path_stable_s=0.,
-                         speed_cap_m_s=None,fault=self.fault)
+                         speed_cap_m_per_s=None,fault=self.fault)
         return reset
 
     def command(self, decision, motion, fresh, point_count):
@@ -255,8 +255,8 @@ class RepositionRecovery:
             if self.latch_reason not in ('insufficient_recovery_support','recovery_budget_exhausted'):
                 self.state='fault'
                 self.fault=self.latch_reason
-        supported=fresh and motion['valid'] and decision['speed_m_s']>0.
-        speed=decision['speed_m_s'] if supported else 0.
+        supported=fresh and motion['valid'] and decision['speed_m_per_s']>0.
+        speed=decision['speed_m_per_s'] if supported else 0.
         steer=decision['steering_rad'] if supported else 0.
         if self.state in ('driving','ramping') and self.has_driven and not supported:
             self.state='waiting'
@@ -289,11 +289,11 @@ class RepositionRecovery:
             else:
                 speed=steer=0.
         if self.state=='ramping':
-            cap=RECOVERY.ramp_start_speed_m_s + RECOVERY.ramp_accel_m_s2*(self.stamp-self.resume_stamp)*1.e-9
-            if cap>=decision.get('cruise_speed_m_s',decision['speed_m_s']) and decision['speed_m_s']>0:
+            cap=RECOVERY.ramp_start_speed_m_per_s + RECOVERY.ramp_accel_m_per_s2*(self.stamp-self.resume_stamp)*1.e-9
+            if cap>=decision.get('cruise_speed_m_per_s',decision['speed_m_per_s']) and decision['speed_m_per_s']>0:
                 self.state='driving'
             else:
-                r['speed_cap_m_s']=cap
+                r['speed_cap_m_per_s']=cap
                 speed=min(speed,cap)
         if speed>0:
             self.has_driven=True
@@ -306,4 +306,4 @@ class RepositionRecovery:
         if self.state in ('driving','ramping'):
             self.state='waiting'
             self.rested=False
-        self.record.update(state=self.state,resume=False,path_stable_s=0.,speed_cap_m_s=None)
+        self.record.update(state=self.state,resume=False,path_stable_s=0.,speed_cap_m_per_s=None)

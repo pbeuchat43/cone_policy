@@ -32,8 +32,8 @@ class AdaptiveSpeed(unittest.TestCase):
 
     def test_fixed_cruise_on_full_length_straight(self):
         for speed in (.5,1.5,3.):
-            r=Policy(speed_m_s=speed).step((0,0,0),track())
-            self.assertEqual(r["speed_m_s"],speed)
+            r=Policy(speed_m_per_s=speed).step((0,0,0),track())
+            self.assertEqual(r["speed_m_per_s"],speed)
             self.assertEqual(r["lookahead_m"],1.)
             self.assertFalse(r["adaptive"])
 
@@ -42,7 +42,7 @@ class AdaptiveSpeed(unittest.TestCase):
         short = [(0., .62), (.02, -.58), (.56, .67), (.60, -.53)]
         for adaptive in (False, True):
             with self.subTest(adaptive=adaptive):
-                p = Policy(speed_m_s=1., adaptive=adaptive)
+                p = Policy(speed_m_per_s=1., adaptive=adaptive)
                 r = p.step((.10, 0., 0.), short, dt=.10)
                 self.assertEqual(r["path_mode"], "bilateral_delaunay")
                 actual = math.dist((-.16, 0.), r["path"][-1])
@@ -53,39 +53,39 @@ class AdaptiveSpeed(unittest.TestCase):
                 k = 2*r["target"][1]/actual**2
                 self.assertAlmostEqual(r["steering_rad"], math.atan(.32*k))
                 self.assertAlmostEqual(r["pursuit_curvature_per_m"], k)
-                self.assertAlmostEqual(r["lookahead_speed_limit_m_s"], actual/preferred)
-                self.assertAlmostEqual(r["speed_m_s"], actual/preferred)
+                self.assertAlmostEqual(r["lookahead_speed_limit_m_per_s"], actual/preferred)
+                self.assertAlmostEqual(r["speed_m_per_s"], actual/preferred)
                 # Braking clearance still covers the speed we arrived at.
                 self.assertGreaterEqual(r["footprint_sweep_m"], .1 + .1 + 1/6)
                 for _ in range(3):
                     r = p.step((.10, 0., 0.), track(), dt=.10)
-                self.assertAlmostEqual(r["lookahead_speed_limit_m_s"], 1.)
-                self.assertAlmostEqual(r["speed_m_s"], 1.)
+                self.assertAlmostEqual(r["lookahead_speed_limit_m_per_s"], 1.)
+                self.assertAlmostEqual(r["speed_m_per_s"], 1.)
 
     def test_fixed_nominal_cruise_yields_to_lateral_acceleration_at_target(self):
         for radius in (-2.8, 2.8):
-            r = Policy(speed_m_s=3.).step((0,0,0), track(radius))
+            r = Policy(speed_m_per_s=3.).step((0,0,0), track(radius))
             self.assertEqual(r["state"], "driving")
             k = abs(2*r["target"][1]/r["lookahead_m"]**2)
-            self.assertLess(r["speed_m_s"], 3.)
-            self.assertAlmostEqual(r["speed_m_s"]**2 * k, 1.)
-            self.assertAlmostEqual(r["target_speed_limit_m_s"], r["speed_m_s"])
+            self.assertLess(r["speed_m_per_s"], 3.)
+            self.assertAlmostEqual(r["speed_m_per_s"]**2 * k, 1.)
+            self.assertAlmostEqual(r["target_speed_limit_m_per_s"], r["speed_m_per_s"])
 
     def test_adaptive_uses_motion_preview_and_brakes_for_both_turns(self):
         dt=.10
         for radius in (2.8,-2.8):
             # Give matched simulated ego observations and a previously moving base.
-            straight=Policy(speed_m_s=3.,adaptive=True).step((.23,0,0),track(),dt=dt)
-            bend=Policy(speed_m_s=3.,adaptive=True).step((.23,0,0),track(radius),dt=dt)
-            self.assertAlmostEqual(bend["vo_speed_m_s"],2.3)
+            straight=Policy(speed_m_per_s=3.,adaptive=True).step((.23,0,0),track(),dt=dt)
+            bend=Policy(speed_m_per_s=3.,adaptive=True).step((.23,0,0),track(radius),dt=dt)
+            self.assertAlmostEqual(bend["vo_speed_m_per_s"],2.3)
             self.assertEqual(bend["lookahead_m"],1.6)
             self.assertEqual(bend["state"],"driving")
-            self.assertLess(bend["speed_m_s"],straight["speed_m_s"]-.4)
+            self.assertLess(bend["speed_m_per_s"],straight["speed_m_per_s"]-.4)
             self.assertAlmostEqual(math.dist([-.16,0],bend["target"]),bend["lookahead_m"])
-            self.assertAlmostEqual(bend["speed_m_s"],bend["curve_speed_limit_m_s"])
+            self.assertAlmostEqual(bend["speed_m_per_s"],bend["curve_speed_limit_m_per_s"])
             self.assertGreater(bend["steering_rad"]*radius,0.)
         ramp=Policy(3.,True).step((0,0,0),track(),dt=.1)
-        self.assertAlmostEqual(ramp["speed_m_s"],.15)
+        self.assertAlmostEqual(ramp["speed_m_per_s"],.15)
         self.assertEqual(ramp["lookahead_m"],.75)
 
     def test_short_path_and_safe_stop(self):
@@ -94,11 +94,11 @@ class AdaptiveSpeed(unittest.TestCase):
         self.assertIsNone(pursuit(path,1.)[1])
         for adaptive in (False,True):
             p=Policy(4.,adaptive)
-            self.assertEqual(p.step(None,track())["speed_m_s"],0)
-            self.assertEqual(p.step((0,0,0),[])["speed_m_s"],0)
+            self.assertEqual(p.step(None,track())["speed_m_per_s"],0)
+            self.assertEqual(p.step((0,0,0),[])["speed_m_per_s"],0)
         for speed in (0.,-1.,float("nan"),10.01):
             with self.assertRaises(ValueError):
-                Policy(speed_m_s=speed)
+                Policy(speed_m_per_s=speed)
 
 
 if __name__=="__main__":
