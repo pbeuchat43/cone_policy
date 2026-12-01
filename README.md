@@ -1,0 +1,53 @@
+# Cone policy
+
+One Python package tracks cones, plans a path and issues speed, steering and camera-pan commands for the campus Slash. Adapters supply capture-aligned measurements. The package runs on a CPU with Python 3.11+, NumPy and SciPy.
+
+## Install and run
+
+Install this checkout in the interpreter that will run your adapter. The distribution is called `cone-policy` and the import is `cone_policy`.
+
+```bash
+python -m pip install .
+python -m unittest discover -s tests
+```
+
+Create one session per drive. Each call consumes one exposure. This example uses an already-screened motion increment to show the calling convention with a fixed clock.
+
+```python
+from cone_policy import Capture, PolicySession
+
+exposure = 1_000_000_000
+session = PolicySession(motion_input="screened", clock_ns=lambda: exposure + 20_000_000)
+result = session.step(Capture(
+    sequence=1, acquisition_ns=exposure, exposure_ns=exposure, dt_s=1/30,
+    observations=[(x, y) for x in (0.6, 1.3, 2.0) for y in (-0.6, 0.6)],
+    motion={"valid": True, "delta": (0.0, 0.0, 0.0)}, max_age_ns=100_000_000,
+    pan_rad=0.0, rgb_half_fov_rad=0.65,
+))
+command = result.output.command
+print(command["speed_m_s"], command["steering_rad"], command["pan_command"])
+```
+
+Use `PolicySession()` for native screened VIO. Supply `imu_calibration` on startup and IMU samples for each interval. The first exposure establishes a motion baseline. Use `session.reset()` for a manual restart on the same or a different course. It forgets the cone map, learned track width, prior motion, previous command and pan search state. The adapter maintains the physical shaft estimate across a policy restart if the servo is still active.
+
+## Adapter contract
+
+| Input | Meaning |
+| --- | --- |
+| Capture identity | Match by sensor clock, generation and acquisition sequence before calling `step` once in exposure order. The adapter discards duplicate and late outputs that belong to a different capture. |
+| `observations` | Measured cone surface points (forward, left) in metres at exposure, in the chassis frame whose origin is halfway between the axles. A matched detector result may legitimately contain zero cones. For a spatial detector with aligned RGB-D, `observations.admit_cone` applies the shared class, height and floor tests using the camera-to-chassis transform at exposure. |
+| `motion` | `valid` and `delta=(dx_m, dy_m, dyaw_rad)` describing the current chassis pose relative to the preceding exposure, in the preceding chassis frame. Positive yaw turns left. Represent an invalid or missing increment with `valid=False, delta=None`. Feed native increments to screened VIO for a new backend. Use `motion_input="screened"` for replays that already contain accepted motion. |
+| IMU | Samples carry `timestamp_ns`, `angular_velocity_rad_s` and `specific_force_m_s2`. Supply samples through exposure, their rate in Hz, and the `base_from_imu` calibration. A moving camera mount uses the shared `ChassisIMU` to compensate for housing motion. |
+| Clock and freshness | `dt_s` is the capture period in seconds. `exposure_ns` uses the IMU sensor clock. `acquisition_ns` uses the same monotonic clock as the session's `clock_ns`. `max_age_ns` is the matched detector result's permissible age. Use `None` when the result is missing. A final clock read can stop a command that expired during computation. |
+| Pan and recovery | `pan_rad` is the estimated shaft angle at exposure. `rgb_half_fov_rad` is the calibrated RGB horizontal half field of view. `PanServo` models a command-only servo. Submit the issued pan target at its effective time. Optional pickup recovery also takes the floor estimate from `reposition_recovery.estimate_floor`. |
+| Output | Send `result.output.command` after all interlocks. It carries `sequence`, forward `speed_m_s`, road-wheel `steering_rad` (left positive), and `pan_command` when pan is active (−1 right to +1 left). `result.decision` and `result.motion` explain the chosen path and motion source. |
+
+The policy owns motion screening, cone tracking, two-sided and one-sided path selection, pursuit, speed control, pan search, optional pickup recovery and final command checks. Isaac supplies sensor acquisition, detector messages, native odometry and command delivery. The same session can consume matching observations from a ROS node or a DREAM Gym environment. Both adapters are future integrations.
+
+The grouped startup profile also carries sensor and simulator settings used to reproduce Isaac studies. The package reads it once at import. Set `CONE_POLICY_PARAMETERS` to the path of a complete profile before launching the process to override it. The legacy `ROBOT_SIM_POLICY_PARAMETERS` variable remains supported at lower precedence. The Isaac adapter saves the effective profile and source hashes with its run. [Default profile](src/cone_policy/policy_parameters.toml) · [Public capture and session API](src/cone_policy/session.py)
+
+## The first VIO gravity estimate
+
+A backend can attach `capture_sequence`, `clock_domain`, `camera_generation`, `tracking_epoch` and optionally `estimator_generation` to the native motion dictionary. Include `gravity_state` (`available`, `unavailable` or `unknown`) and `first_gravity_sequence` (integer or `None`). Repeat that first acquisition ID on subsequent reports from the same epoch. Capture sequences refer to sensor acquisitions and can have gaps. Match each motion report to the enclosing capture before passing it to the session.
+
+If the first gravity estimate belongs to acquisition *g*, the screened policy rejects the native increment ending at *g+1*, in either direction. It tries the existing cone/gyro bridge and issues a stop if motion cannot be supported. Subsequent returns to native motion go through the regular confirmation checks. Withheld telemetry leaves *g* unknown and the usual screens active. A report arriving after *g+1* cannot change an issued command or move the veto to a later frame. The original Isaac binding and its archived recordings report a per-capture gravity vector instead. [Motion screen](src/cone_policy/motion_filter.py) · [Gravity contract tests](tests/test_gravity_contract.py)

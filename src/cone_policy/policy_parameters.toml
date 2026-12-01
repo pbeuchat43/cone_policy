@@ -1,0 +1,401 @@
+# Isaac Sim cone-driving policy · startup parameters
+# Defaults reproduce the fixed controller from the preferred-lookahead and continuation studies.
+# Edit this file before a run, or set ROBOT_SIM_POLICY_PARAMETERS to a complete
+# copy. Explicit runner options override corresponding [modes] values.
+# Distances are metres, angles are radians unless marked deg, and times carry units.
+
+[modes]
+camera_model = "d455"
+odometry = "vio"                # off, vo (stereo), or vio (stereo + IMU)
+vio_motion = "screened"         # Default for current VIO. Older comparison policies default to raw.
+pan_rule = "pursuit-preview"    # fixed, preview, pursuit-preview, coverage, hybrid
+offset_mode = "remembered"      # Half the last supported width, or the fixed offset before the first estimate.
+cruise_speed_m_s = 1.0
+adaptive = false                # Add path-preview, horizon and acceleration limits and a speed-based preferred lookahead.
+auto_recover = false            # Camera/IMU reposition supervisor. Requires calibrated, screened VIO.
+fps = 30                        # Simulated exposure and controller rate.
+plant = "limited"               # ideal or limited
+command_delay_ms = 0.0          # Simulated capture-to-actuation delay, shared with the pan estimator.
+
+[vehicle]
+# Chassis model used by the policy. The wheelbase is shared with the bicycle plant.
+wheelbase_m = 0.320
+half_width_m = 0.145
+rear_overhang_m = 0.120         # Behind the rear axle.
+front_overhang_m = 0.120        # Beyond the front axle.
+cone_radius_m = 0.0425          # Radius of the cone flange for body clearance.
+accel_m_s2 = 2.5                # Limited plant and motion prior.
+brake_m_s2 = 3.0                # Also used for the planner's body sweep to a full stop.
+max_command_speed_m_s = 10.0    # Command interface bound; cruise can be lower.
+max_command_steering_rad = 0.55 # Interface bound; pursuit has a separate tuning limit.
+steer_rate_rad_s = 3.0          # Limited plant.
+lateral_accel_m_s2 = 3.2        # Limited plant's grip cap.
+integration_rate_hz = 200       # Nominal substeps per second of the limited plant.
+
+[capture]
+result_cache_depth = 4          # Best-effort ROS queue and identity-matched result cache.
+discovery_timeout_s = 40.0      # Startup wait for detector endpoints.
+discovery_poll_s = 0.05
+result_poll_s = 0.01            # Spin interval while waiting for this exposure's result.
+# The wait deadline and freshness limit both use detector.max_frame_age_ms.
+
+# ROS parameters passed to rgbd_object_detector for simulated cone driving.
+# Optical depth is measured along the camera's forward axis.
+[detector]
+score_threshold = 0.5         # Inclusive minimum class confidence, 0 to 1.
+iou_threshold = 0.5           # Suppress a lower-scoring box of the same class above this intersection-over-union.
+pre_nms_limit = 1000          # Highest-scoring candidates retained before suppression (1 to 8400).
+max_detections = 20           # Maximum boxes per result (1 to 100).
+roi_fraction = 0.5            # Centered fraction of box width and height sampled for depth (0.01 to 1).
+min_depth_m = 0.1             # Nearest accepted optical depth, metres.
+max_depth_m = 5.0             # Farthest accepted optical depth, metres.
+min_valid_pixels = 5          # Minimum accepted depth samples in the sampled box region.
+min_valid_fraction = 0.05     # Minimum fraction of that region with accepted depth.
+max_frame_age_ms = 500.0      # Maximum capture age at admission and completion (10 to 2000 ms).
+
+# Convert a spatial detection to a chassis-frame point (forward, left, up).
+[observation]
+class_id = "blue_cone"        # Detector class used as a boundary observation.
+min_forward_m = 0.0           # Point must be strictly forward of this chassis X coordinate.
+min_height_m = -0.025         # Inclusive lower chassis Z bound.
+max_height_m = 0.14           # Inclusive upper chassis Z bound.
+floor_check_max_depth_m = 2.0   # Attempt the floor veto only inside this optical depth.
+floor_check_max_height_m = 0.025 # Attempt the floor veto only below this chassis height (inclusive).
+floor_min_box_px = 8          # Minimum detector box width and height for fitting a floor plane.
+floor_ring_offset = 0.65      # Ring side distance from box centre, as a fraction of box width or height.
+floor_ring_half_span = 0.48   # Range sampled along each ring side, in box widths or heights from its middle.
+floor_samples_per_side = 5    # Equally spaced depth samples per ring side.
+floor_min_ring_samples = 18   # Minimum valid samples across the four sides to attempt a plane fit.
+floor_min_up_cosine = 0.90    # Minimum absolute dot product of plane normal and chassis up.
+floor_max_ring_residual_m = 0.008   # Largest accepted distance from any ring point to the plane.
+floor_max_box_residual_m = 0.012    # Largest accepted distance from any interior pixel to the plane.
+
+# Camera mast, gaze scoring and absolute position command. Positive yaw points left.
+[pan]
+limit_deg = 60.0              # Travel from straight ahead to either mechanical stop.
+servo_rate_rpm = 115.0        # Shaft slew rate in revolutions per minute.
+pivot_xyz_m = [-0.135, 0.0, 0.34] # Vertical goBILDA shaft, measured on the car 55 mm aft of the neutral stereo midpoint.
+
+preview_distance_m = 2.0      # Arc length along the selected path for the preview target.
+min_forward_m = 0.05          # Minimum target or track X ahead of the shaft for a usable bearing.
+track_min_range_m = 0.30      # Minimum planar cone range from the shaft.
+track_max_range_m = 4.5       # Maximum planar cone range from the shaft.
+track_max_unseen_s = 1.2      # Oldest unseen track eligible for gaze scoring.
+track_confirm_hits = 2        # Minimum hits for full gaze weight.
+track_unconfirmed_weight = 0.5 # Weight relative to a confirmed track.
+track_decay_s = 0.8           # Exponential time constant for aging the track weight.
+near_track_forward_m = 1.8    # Forward distance from the shaft within which to boost a track.
+near_track_weight = 1.35      # Multiplier for those near tracks.
+
+grid_max_step_deg = 3.0       # Maximum spacing between gaze candidates, including centre and both stops.
+visibility_rim_deg = 12.0     # Fade visibility linearly through this angular band at each field edge.
+off_axis_penalty = 0.20       # Quadratic reduction in a track's visibility as it approaches the edge.
+off_center_penalty = 0.045    # Quadratic penalty on angle as a fraction of the shaft limit.
+slew_penalty = 0.04           # Penalty per shaft limit of travel from the current angle.
+preview_penalty = 0.75        # Hybrid quadratic penalty on preview error measured in half fields of view.
+
+# Pursuit-preview predicts the next exposure from the most recent accepted chassis increment.
+pursuit_preview_radius_m = 1.0 # Rear-axle radius for camera gaze. Zero follows the current wheel target.
+curvature_gain_m2 = 0.25      # Signed inside offset (m) per unit of local path curvature (1/m).
+curvature_sample_m = 0.40     # Arc-length spacing for the local signed curvature estimate.
+boundary_support_radius_m = 0.75 # Locality along the path for an observed inside boundary.
+max_lateral_width_fraction = 0.50 # Fraction of the full width allowed as an offset (0..0.5).
+
+# Common search in all modes. Count a full cycle as left, then right.
+search_cycles = 2             # Zero disables search. Park centered after exhausting the budget.
+search_delay_s = 0.50         # Continuous sensor time without fresh supported geometry before moving.
+search_hold_s = 1.0           # Dwell at each extreme, timed from estimated arrival at the stop.
+command_deadband_deg = 1.25   # Hold the issued angle inside this target error.
+command_rate_deg_s = 75.0     # Maximum rate of change of the issued angle.
+command_filter_s = 0.16       # Time constant of first-order command smoothing.
+
+[odometry]
+# Native stereo tracking. Camera intrinsics, extrinsics and IMU noise come from calibration.
+bottom_crop_px_at_480 = 140   # Rows masked at the bottom of a 480-row image, scaled to actual height. Excludes the vehicle.
+min_left_observations = 8     # Minimum tracked left-eye features for each usable pose.
+min_right_observations = 8    # Minimum right-eye observations on the stereo keyframe that anchors a new track.
+tracker_reset_gap_ns = 1_000_000_000  # A longer exposure gap starts a new native tracker and pose history.
+
+[motion]
+# Exposure timing gates used by the motion screen and reposition recovery. Multipliers are in nominal sample periods.
+capture_period_min_ratio = 0.3
+capture_period_max_ratio = 2.5
+max_capture_interval_s = 1.0          # Absolute ceiling on the capture period and on a usable interval.
+max_imu_gap_periods = 2.5             # Largest gap between IMU samples or from the last sample to the exposure.
+
+# Match depth cones in both directions around the predicted pose. All distance gates operate in the vehicle frame.
+min_cone_pairs = 3                    # Minimum mutual pairs after outlier rejection. Must be at least two.
+cone_match_radius_m = 0.13            # Maximum distance to the closest cone after applying the prior.
+cone_match_margin_m = 0.065           # Required distance advantage over the second closest cone.
+cone_offset_residual_m = 0.045        # Keep offsets within this distance of their componentwise median.
+min_cone_span_m = 0.65                # At least one pair of matched cone positions must span this distance.
+
+# Accept native translation within base + travel_gain * |predicted travel| + time_gain * dt^2.
+native_position_base_m = 0.045
+native_position_travel_gain = 0.20
+native_position_time_gain_m_s2 = 4.0
+# Accept native yaw within base + rate * dt + turn_gain * |measured gyro turn|.
+native_yaw_base_rad = 0.032
+native_yaw_rate_rad_s = 0.25
+native_yaw_turn_gain = 0.12
+# Independently matched cones can corroborate native translation. Both bounds grow with |predicted travel|.
+corroboration_cone_base_m = 0.015     # Native-to-observed error at zero travel.
+corroboration_cone_travel_gain = 0.04
+corroboration_prior_base_m = 0.075    # Native-to-prior error at zero travel.
+corroboration_prior_travel_gain = 0.20
+
+# Cone/gyro fallback requires agreement with predicted translation and the turn commanded at the rear axle.
+bridge_position_base_m = 0.055
+bridge_position_travel_gain = 0.15    # Additional translation tolerance per metre of predicted travel.
+bridge_yaw_base_rad = 0.075
+bridge_yaw_rate_rad_s = 0.45          # Additional gyro/command yaw tolerance per second.
+bridge_yaw_turn_gain = 0.35           # Additional yaw tolerance per radian of commanded turn.
+bridge_correction_limit_m = 0.012     # Maximum translation correction toward the cone estimate per exposure.
+forward_direction_min_m = 0.01        # In screened mode both prior and observed rear-axle chords must exceed this to veto a reverse step.
+max_bridge_s = 0.17                   # Cumulative time allowed on fallback before latching a stop.
+max_bridge_steps = 4                  # Maximum consecutive fallback exposures.
+max_bridge_travel_m = 0.20            # Cumulative fallback translation budget.
+native_confirmations = 2              # Consecutive credible native deltas required to leave fallback.
+speed_update_accel_limit_m_s2 = 4.0   # Bound the measured speed change per second before smoothing.
+speed_update_weight = 0.5             # Fraction of the bounded speed correction applied each update.
+
+[ground]
+# Fit the floor below the image horizon. Fractions refer to full frame width/height, starting at the top left.
+image_x_fraction = [0.10, 0.90]       # Left and right sampling limits.
+image_y_fraction = [0.43, 0.79]       # Top and bottom sampling limits.
+sample_columns = 15
+sample_rows = 10
+min_depth_m = 0.15                    # Discard nearer optical-depth readings.
+forward_range_m = [0.32, 3.5]         # Near and far limits along the base X axis.
+max_abs_lateral_m = 1.8               # Maximum distance from the vehicle centerline.
+min_support_points = 40               # Minimum eligible points before fitting and minimum final inlier count.
+fit_iterations = 3                    # Number of least-squares fits with median-based trimming. Must be positive.
+min_fit_points = 30                   # Minimum retained points for an intermediate plane fit.
+fit_residual_floor_m = 0.012          # Minimum allowed vertical residual during trimming.
+fit_median_multiplier = 2.5           # Multiply median absolute residual by this to set the trimming limit.
+final_residual_m = 0.018              # Maximum vertical residual counted as final plane support.
+min_support_fraction = 0.60           # Minimum fraction of eligible points on the plane.
+min_forward_span_m = 0.24             # Required support extent in the vehicle's forward direction.
+min_lateral_span_m = 0.35             # Required support extent across the vehicle.
+grounded_height_tolerance_m = 0.032   # Maximum absolute height error at the chassis for ground contact.
+grounded_tilt_limit_deg = 7.0         # Maximum fitted floor slope for ground contact.
+
+[recovery]
+# Estimate nominal ride height before handling. Hold the estimate fixed during a relocation.
+ride_height_history_samples = 32       # Max number of recent ground measurements kept.
+ride_height_history_ns = 650_000_000  # Max age of a retained measurement.
+ride_height_min_samples = 5
+ride_height_min_span_ns = 100_000_000
+ride_height_max_mad_m = 0.0025        # Maximum median absolute deviation of a trusted height history.
+ride_height_band_m = 0.008            # Allowed height departure from the measured prehandling level.
+return_history_ns = 230_000_000       # Age limit for samples used to confirm the vehicle is back at ride height.
+return_min_span_ns = 160_000_000      # Required duration at ride height after relocation.
+return_max_height_range_m = 0.003     # Maximum peak-to-peak height variation during return confirmation.
+
+# Detect external motion while parked. The slow translation test drops the largest single increment in its window.
+slide_min_duration_s = 0.06           # Duration before accumulated fast translation or rotation counts as a slide.
+slide_min_travel_m = 0.025
+slide_min_turn_rad = 0.045
+slide_speed_range_m_s = [0.10, 3.0]   # Open interval of raw VIO linear speeds eligible for fast-slide detection.
+slide_yaw_rate_range_rad_s = [0.25, 4.0] # Open interval of raw VIO yaw rates eligible for fast-slide detection.
+translation_window_ns = 210_000_000   # Keep increments younger than this when detecting a slow slide.
+translation_min_span_s = 0.09         # Required observed time after dropping the largest increment.
+translation_min_travel_m = 0.004      # The remaining net translation must exceed both distance and speed gates.
+translation_min_speed_m_s = 0.020
+lift_min_duration_s = 0.06            # Duration of a sustained floor departure that counts as a lift.
+
+# Stationarity requires all four gates and no coherent translation.
+still_max_speed_m_s = 0.040           # Raw VIO planar speed.
+still_max_yaw_rate_rad_s = 0.15       # Raw VIO yaw rate magnitude.
+still_max_gyro_rad_s = 0.17           # Largest IMU angular velocity magnitude over the exposure.
+still_max_force_error_m_s2 = 0.65     # Largest absolute deviation of specific-force magnitude from standard gravity.
+waiting_rest_s = 0.12                 # Stationary time before a waiting vehicle is considered parked.
+handling_quiet_s = 0.10               # Grounded stationary time after handling before reacquiring starts.
+
+# Restart only after sustained path and ground evidence, then gradually release a command-speed cap.
+min_path_points = 2                   # Minimum observed points supporting the proposed path.
+max_target_shift_m = 0.18             # A larger lateral target change restarts the path confirmation timer.
+resume_stable_s = 0.23                # Minimum duration for both stable path support and grounded stationarity.
+ramp_start_speed_m_s = 0.20           # Speed cap at the moment of restart.
+ramp_accel_m_s2 = 0.8                 # Rate of increase of the speed cap until cruise is reached.
+
+[tracking]
+# A capture enters the cone map only if its ego motion and supplied uncertainty are plausible.
+default_dt_s = 0.1
+max_dt_s = 1.0
+max_delta_m = 0.50
+max_delta_yaw_rad = 0.65
+max_delta_xy_std_m = 0.25    # Applied to each translation axis.
+max_delta_yaw_std_rad = 0.18
+
+# Fallback odometry standard deviations grow with translation and absolute yaw.
+delta_x_std_base_m = 0.002
+delta_x_std_per_m = 0.045
+delta_y_std_base_m = 0.002
+delta_y_std_per_m = 0.035
+delta_yaw_std_base_rad = 0.0015
+delta_yaw_std_per_rad = 0.035
+delta_yaw_std_rad_per_m = 0.015
+
+# Filter incoming cone centers, then match using both distance gates.
+observation_min_x_m = -0.20
+observation_max_x_m = 7.0
+observation_max_abs_y_m = 4.0
+duplicate_distance_m = 0.085
+observation_x_std_base_m = 0.025
+observation_x_std_per_m = 0.012    # Per metre of cone range.
+observation_y_std_base_m = 0.020
+observation_y_std_per_m = 0.007
+association_distance_m = 0.30
+association_chi2 = 9.21034         # Squared Mahalanobis distance, 99% gate in 2D.
+
+# Track retention and the observation timeout that stops planning.
+confirmed_hits = 2
+confirmed_ttl_s = 3.2
+tentative_ttl_s = 0.45
+track_min_x_m = -0.75
+track_max_x_m = 7.0
+track_max_abs_y_m = 4.0
+track_max_std_m = 0.25             # Along the most uncertain axis.
+observation_timeout_s = 0.45
+
+[gates]
+nominal_width_m = 1.20             # Width prior before a bilateral measurement is available.
+horizon_m = 4.0                    # Maximum rewarded length and gate-search horizon.
+local_min_x_m = -0.75
+local_horizon_extension_m = 0.85   # Include cone endpoints beyond the planning horizon.
+local_max_abs_y_m = 3.0
+min_width_m = 0.62
+min_transverse_fraction = 0.50     # Projected width as a fraction of the full gate edge.
+
+# Reject gate edges containing another cone in their central strip.
+interior_end_fraction = 0.22       # Exclude this fraction at each end.
+interior_max_distance_m = 0.45
+interior_distance_fraction = 0.25  # Also cap strip half-width by this fraction of edge length.
+
+# Root gate midpoint relative to the rear axle.
+root_min_x_m = 0.055
+root_max_x_m = 2.5
+root_lateral_base_m = 0.25
+root_lateral_per_m = 0.20
+root_distance_group_m = 0.38
+min_path_gates = 3
+min_length_after_root_m = 0.37
+
+# Transitions between adjacent triangles.
+min_step_m = 0.07
+max_step_m = 0.92
+max_heading_rad = 1.32
+bend_base_rad = 0.55
+bend_per_m = 0.50
+narrow_width_m = 1.10
+narrow_bend_rad_per_m = 0.85
+narrow_bend_cap_rad = 0.17
+min_prior_transverse_fraction = 0.45
+
+# Gate path score starts with length. These are reward and penalty coefficients.
+root_lateral_penalty = 1.8
+root_width_penalty = 0.40
+gate_reward = 0.025
+target_shift_penalty = 1.1
+side_conflict_penalty = 2.0
+bend_penalty = 0.45
+width_change_penalty = 0.35
+continuity_penalty = 0.40
+continuity_distance_cap_m = 1.0
+width_prior_penalty = 0.35
+
+[row_evidence]
+fresh_age_s = 0.36                # Maximum unseen age for evidence on either boundary.
+anchor_extension_m = 0.75         # Beyond the current lookahead, stop assigning side labels.
+side_memory_s = 0.50              # Age limit for penalizing conflicts with prior labels.
+min_fresh_per_side = 2
+far_deviation_m = 0.65            # Reject a distant row bend exceeding both cutoffs.
+far_turn_rad = 0.85
+entrance_radius_m = 1.20          # Gather confirmed rows within this distance of the root.
+width_jump_m = 0.25               # Larger jumps need extra near-row or entrance evidence.
+width_jump_min_anchors_per_side = 2
+entrance_max_lateral_per_m = 0.24
+entrance_min_confirmed_per_side = 2
+transition_shift_m = 0.20         # Target shift when rejoining both rows that needs confirmation.
+transition_min_anchors_per_side = 2
+width_memory_time_s = 0.40        # Exponential smoothing time constant for measured width.
+
+[boundary]
+fixed_offset_m = 0.60             # Inward offset in fixed mode and before the first remembered width.
+# Single-row fallback. Limit which local tracks can enter a chain.
+min_x_m = -0.70
+max_x_m = 4.5
+max_abs_y_m = 3.0
+max_unseen_s = 0.85
+chain_start_max_x_m = 1.85
+chain_min_dx_m = 0.08
+chain_min_gap_m = 0.20
+chain_max_gap_m = 1.8
+chain_max_heading_rad = 1.38
+chain_initial_bend_rad = 0.90
+chain_bend_base_rad = 0.45
+chain_bend_rad_per_m = 0.32
+chain_point_reward = 0.30
+chain_gap_reward = 0.35
+chain_bend_penalty = 0.95
+chains_per_endpoint = 5
+min_chain_points = 3
+min_span_m = 0.90
+min_fresh_points = 2
+cold_min_fresh_points = 3
+fit_window_points = 5             # Number of nearest stations in the local quadratic fit (at least 3).
+fit_residual_scale_m = 0.075      # Downweight fit residuals above this distance.
+
+# Select the inward offset and require a forward, traversable centerline.
+cold_min_separation_m = 0.22
+cold_separation_extra_m = 0.60    # Added to the requested offset to bound cold-start separation.
+cold_max_heading_rad = 0.83
+min_ahead_of_rear_m = 0.045
+min_ahead_points = 2
+first_center_max_x_m = 1.9
+min_center_dx_m = 0.02
+
+# Score the fitted row and resolve opposing-side candidates.
+anchor_reward = 0.12
+rewarded_anchor_cap = 3
+separation_penalty = 0.45
+target_shift_penalty = 2.3
+fit_error_penalty = 2.0
+ambiguous_score_gap = 0.45
+ambiguous_steering_gap_rad = 0.11
+
+[continuation]
+# Experimental. Only follow a previously accepted path while its original landmarks corroborate it.
+enabled = false
+max_duration_s = 2.0
+max_speed_m_s = 0.40
+max_sigma_m = 0.08          # Largest principal position standard deviation of an anchor.
+max_residual_m = 0.10       # Raw measurement versus the original, ego-motion-transported anchor.
+
+[pursuit]
+lookahead_m = 1.0                 # Preferred rear-axle radius in fixed mode. A credible shorter path uses its endpoint.
+adaptive_min_lookahead_m = 0.75
+adaptive_max_lookahead_m = 1.60
+adaptive_lookahead_time_s = 0.38  # Add speed times this interval to the minimum lookahead.
+min_target_forward_m = 0.10       # Minimum forward displacement of either a circle target or a path endpoint.
+max_steering_rad = 0.45           # Front road-wheel angle.
+
+[footprint]
+centerline_margin_m = 0.0125      # Added to vehicle half-width and cone radius for segment checks.
+sweep_spacings_m = [0.06, 0.015, 0.003]  # Rear-axle arc samples, coarse to fine.
+min_sweep_m = 0.30
+command_transit_s = 0.10         # Sweep covers one capture, command transit and braking to rest.
+# The broad-phase search rounds cone radius up to the next millimetre.
+
+[speed]
+# Both modes cap cruise by effective/preferred lookahead and lateral acceleration at the wheel target.
+# Adaptive speed also considers path-preview curvature, available stopping distance and acceleration.
+preview_distance_m = 3.0
+preview_spacing_m = 0.50
+curvature_floor_per_m = 0.001
+max_lateral_accel_m_s2 = 1.0
+horizon_brake_m_s2 = 1.6
+horizon_reserve_m = 0.55
+min_braking_distance_m = 0.05
+max_accel_m_s2 = 1.5

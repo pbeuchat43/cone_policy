@@ -1,0 +1,877 @@
+# Copyright (c) 2026 Paul N. Beuchat. SPDX-License-Identifier: MIT
+"""Ego-frame cone mapping, Delaunay gate traversal and Ackermann pure pursuit.
+
+Input axes are base_link (+X forward, +Y left, +yaw counterclockwise). No
+track side, survey, global pose or absolute odometry is needed.
+"""
+from collections import defaultdict
+from dataclasses import dataclass
+import math
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import Delaunay, QhullError
+
+from .policy_parameters import PARAMS
+
+
+TRACKING = PARAMS.tracking
+GATES = PARAMS.gates
+ROWS = PARAMS.row_evidence
+BOUNDARY = PARAMS.boundary
+PURSUIT = PARAMS.pursuit
+FOOTPRINT = PARAMS.footprint
+SPEED_LIMITS = PARAMS.speed
+VEHICLE = PARAMS.vehicle
+
+WIDTH = GATES.nominal_width_m
+WHEELBASE = VEHICLE.wheelbase_m
+REAR_X = -WHEELBASE/2
+FRONT_FROM_REAR_M = WHEELBASE + VEHICLE.front_overhang_m
+LOOKAHEAD = PURSUIT.lookahead_m
+SPEED = PARAMS.modes.cruise_speed_m_s
+MAX_STEERING = PURSUIT.max_steering_rad
+HORIZON = GATES.horizon_m
+MIN_CONE_CLEARANCE = VEHICLE.half_width_m + VEHICLE.cone_radius_m + FOOTPRINT.centerline_margin_m
+EUCLIDEAN_GATE = TRACKING.association_distance_m
+CHI2_GATE = TRACKING.association_chi2
+
+
+def rotation(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s], [s, c]])
+
+
+def predict(point, covariance, delta, delta_cov):
+    """Inverse ego motion. Delta covariance is (dx,dy,dyaw) in the prior base."""
+    r = rotation(-delta[2])
+    updated = r @ (point - delta[:2])
+    g = np.column_stack((-r, [updated[1], -updated[0]]))
+    return updated, r @ covariance @ r.T + g @ delta_cov @ g.T
+
+
+def associate(tracks, observations):
+    """Maximum-cardinality gated assignment, then minimum total squared Mahalanobis distance."""
+    if not tracks or not observations:
+        return []
+    measurements = np.asarray([z for z, _ in observations])
+    noises = np.asarray([r for _, r in observations])
+    n, m = len(tracks), len(observations)
+    # A dummy column per track lets it remain unmatched. Missing one permitted
+    # pair costs more than the largest possible difference between full matches.
+    miss = (min(m,n)+1)*CHI2_GATE
+    costs = np.full((n, m+n), miss)
+    for i, (mean, p) in enumerate(tracks):
+        d = measurements-mean
+        innovation = p+noises
+        solved = np.linalg.solve(innovation, d[...,None])[...,0]
+        distance = np.einsum("ij,ij->i", d, solved)
+        allowed = (np.einsum("ij,ij->i",d,d) <= EUCLIDEAN_GATE**2) & (distance <= CHI2_GATE)
+        costs[i,:m] = np.where(allowed, distance, miss*2)
+    rows, cols = linear_sum_assignment(costs)
+    return [(int(i),int(j)) for i,j in zip(rows,cols) if j<m and costs[i,j] < miss]
+
+
+def delaunay(points):
+    if len(points)<3:
+        return []
+    try:
+        return [tuple(map(int,t)) for t in Delaunay(points).simplices]
+    except QhullError:
+        return []
+
+
+@dataclass
+class Track:
+    id: int
+    mean: np.ndarray
+    covariance: np.ndarray
+    hits: int = 1
+    unseen: float = 0.
+
+
+def observation_noise(x, y):
+    # Cone estimates summarize a central depth ROI. Range noise grows with
+    # distance; rotation uncertainty enters separately through the VO Jacobian.
+    distance = math.hypot(x,y)
+    return np.diag([(TRACKING.observation_x_std_base_m + TRACKING.observation_x_std_per_m*distance)**2,
+                    (TRACKING.observation_y_std_base_m + TRACKING.observation_y_std_per_m*distance)**2])
+
+
+def angle_error(a, b):
+    return abs(math.remainder(a-b, 2*math.pi))
+
+
+@dataclass
+class Gate:
+    midpoint: np.ndarray
+    edge: np.ndarray
+    width: float
+    track_ids: tuple
+
+
+MIN_GATE_WIDTH = GATES.min_width_m
+
+
+def triangulate(tracks):
+    """Build the local gate graph once. An intervening landmark can split a gate."""
+    gates = {}
+    neighbours = defaultdict(list)
+    points = np.array([t.mean for t in tracks])
+    triangles = delaunay(points)
+    rejected = set()
+    for i,(a,b,c) in enumerate(triangles):
+        edges = []
+        for u,v in ((a,b),(b,c),(c,a)):
+            key = tuple(sorted((u,v)))
+            if key in rejected:
+                continue
+            if key not in gates:
+                edge = points[v]-points[u]
+                length = math.hypot(*edge)
+                if length < MIN_GATE_WIDTH:
+                    rejected.add(key)
+                    continue
+                rel = points-points[u]
+                fractions = rel@edge/(length*length)
+                distances = np.abs(rel[:,0]*edge[1]-rel[:,1]*edge[0])/length
+                strip = min(GATES.interior_max_distance_m, GATES.interior_distance_fraction*length)
+                if np.any((fractions > GATES.interior_end_fraction)
+                          & (fractions < 1 - GATES.interior_end_fraction) & (distances < strip)):
+                    rejected.add(key)
+                    continue
+                midpoint = (points[u]+points[v])/2
+                gates[key] = Gate(midpoint,edge,length,(tracks[u].id,tracks[v].id))
+            edges.append(key)
+        for key in edges:
+            neighbours[key].extend((i,other) for other in edges if other!=key)
+    return gates,neighbours,len(triangles)
+
+
+def clear_segment(start, end, positions):
+    segment = end-start
+    fraction = np.clip(((positions-start) @ segment) / (segment@segment), 0., 1.)
+    offset = positions-start-fraction[:,None]*segment
+    return bool(np.all(np.einsum("ij,ij->i",offset,offset) >= MIN_CONE_CLEARANCE**2))
+
+
+def clear_pursuit_arc(steer, length, positions):
+    """Sweep the commanded constant-steering body over a rear-axle travel distance.
+
+    Camera/plant errors and steering lag are evaluated separately. Between
+    samples a body point moves at most ds*(1 + r*abs(curvature)). Refine only
+    when that bound leaves the measured flange clearance inconclusive.
+    """
+    curvature = math.tan(steer)/WHEELBASE
+    # Bound the displacement of any body point about the rear axle.
+    radius = math.hypot(max(FRONT_FROM_REAR_M, VEHICLE.rear_overhang_m), VEHICLE.half_width_m)
+    if abs(curvature)<1e-8:
+        dx = np.maximum.reduce([np.zeros(len(positions)),REAR_X-VEHICLE.rear_overhang_m-positions[:,0],
+                                positions[:,0]-(REAR_X+length+FRONT_FROM_REAR_M)])
+        dy = np.maximum(np.abs(positions[:,1])-VEHICLE.half_width_m,0.)
+        return bool(np.all(dx*dx+dy*dy >= VEHICLE.cone_radius_m**2))
+    search_radius = length + radius + math.ceil(VEHICLE.cone_radius_m*1000)/1000
+    nearby = positions[np.hypot(positions[:,0]-REAR_X,positions[:,1]) <= search_radius]
+    if not len(nearby):
+        return True
+    for spacing in FOOTPRINT.sweep_spacings_m:
+        n = max(1,math.ceil(length/spacing))
+        yaw = np.linspace(0.,curvature*length,n+1)
+        co,si = np.cos(yaw)[:,None],np.sin(yaw)[:,None]
+        dx = nearby[:,0]-(REAR_X+si/curvature)
+        dy = nearby[:,1]-(1.-co)/curvature
+        along = dx*co+dy*si
+        across = dy*co-dx*si
+        gx = np.maximum(np.maximum(-VEHICLE.rear_overhang_m-along,along-FRONT_FROM_REAR_M),0.)
+        gy = np.maximum(np.abs(across)-VEHICLE.half_width_m,0.)
+        clearance = math.sqrt(float(np.min(gx*gx+gy*gy)))-VEHICLE.cone_radius_m
+        if clearance<=0.:
+            return False
+        if clearance>length/(2*n)*(1.+radius*abs(curvature)):
+            return True
+    return False
+
+
+def select_path(tracks, previous, lookahead=LOOKAHEAD, *, previous_width=None, continuing_row=False, sweep_distance=None, prior_sides=None):
+    """Search forward paths through neighbouring triangles, validating each prospective winner.
+
+    Width is measured normal to travel. A gradual change costs little and a
+    wider opening can win outright when two distinct, fresh rows support it.
+    """
+    rear = np.array([REAR_X,0.])
+    sweep_distance = lookahead if sweep_distance is None else sweep_distance
+    gates,adjacent,n_triangles = triangulate(tracks)
+    positions = np.asarray([t.mean for t in tracks])
+    info = dict(triangles=n_triangles,candidate_gates=len(gates),candidate_paths=0)
+    confirmed = {t.id for t in tracks if t.hits>=TRACKING.confirmed_hits}
+    roots = []
+    for key,gate in gates.items():
+        if confirmed and not confirmed.issuperset(gate.track_ids):
+            continue
+        dx,dy = gate.midpoint-rear
+        width = abs(gate.edge[1])
+        if (GATES.root_min_x_m < dx <= GATES.root_max_x_m
+                and abs(dy) <= GATES.root_lateral_base_m + GATES.root_lateral_per_m*dx
+                and width >= MIN_GATE_WIDTH and width >= GATES.min_transverse_fraction*gate.width
+                and clear_segment(rear,gate.midpoint,positions)):
+            roots.append((math.hypot(dx,dy),key))
+    if not roots:
+        return [],[],info
+    roots.sort()
+    prior_target = preferred_pursuit(previous,lookahead)[1] if len(previous)>1 else None
+    group_end = roots[0][0] + GATES.root_distance_group_m
+    best_score, best_ids = -math.inf, ()
+    transitions = {}
+    by_id = {t.id:t for t in tracks}
+    short_paths = []
+
+    def validated_score(ids, score, incumbent):
+        path = [rear.tolist()]+[gates[k].midpoint.tolist() for k in ids]
+        steer,target = preferred_pursuit(path,lookahead)
+        if target is None:
+            return -math.inf
+        shift = abs(target[1]-prior_target[1]) if prior_target else 0.
+        score -= GATES.target_shift_penalty*shift
+        if score <= incumbent or not clear_pursuit_arc(steer,sweep_distance,positions):
+            return -math.inf
+        evidence = bilateral_evidence(path,[gates[k].track_ids for k in ids],tracks,
+                    anchor_horizon=lookahead+ROWS.anchor_extension_m,relaxed=True,
+                    previous_width=previous_width,confirm_near=continuing_row and shift>ROWS.transition_shift_m)
+        if evidence is None:
+            return -math.inf
+        if prior_sides:
+            anchors,_ = evidence
+            conflicts = sum(t in prior_sides and prior_sides[t]!=side and by_id[t].unseen<=FRESH_ROW_S
+                            for t,side in anchors.items())
+            score -= GATES.side_conflict_penalty*conflicts
+        return score
+
+    for distance,start in roots:
+        if distance>group_end:
+            if best_ids:
+                break
+            group_end = distance + GATES.root_distance_group_m
+        root=gates[start]
+        heading=math.atan2(root.midpoint[1],root.midpoint[0]-REAR_X)
+        width=abs(root.edge[1])
+        penalty = GATES.root_lateral_penalty*abs(root.midpoint[1])
+        if previous_width is not None:
+            penalty += GATES.root_width_penalty*abs(math.log(width/previous_width))
+        stack=[((start,),frozenset(),heading,distance,penalty,width,False)]
+        while stack:
+            ids,triangles,heading,length,penalty,width,reaches = stack.pop()
+            here=gates[ids[-1]].midpoint
+            reaches = reaches or math.dist(here,rear)>=lookahead
+            if len(ids) >= GATES.min_path_gates and length-distance >= GATES.min_length_after_root_m:
+                score = min(length,HORIZON) + GATES.gate_reward*len(ids) - penalty
+                if not reaches:
+                    if not best_ids:
+                        short_paths.append((group_end,score,ids))
+                elif score>best_score:
+                    score = validated_score(ids,score,best_score)
+                    if score>best_score:
+                        info['candidate_paths']+=1
+                        best_score,best_ids=score,ids
+            if length>=HORIZON:
+                continue
+            for triangle,target in adjacent[ids[-1]]:
+                if (triangle in triangles or target in ids
+                    or (confirmed and not confirmed.issuperset(gates[target].track_ids))):
+                    continue
+                key=ids[-1],target
+                if key not in transitions:
+                    gate=gates[target]
+                    dx,dy=gate.midpoint-here
+                    step=math.hypot(dx,dy)
+                    next_heading=math.atan2(dy,dx)
+                    transverse=abs(dx*gate.edge[1]-dy*gate.edge[0])/max(step,1e-10)
+                    valid = (GATES.min_step_m <= step <= GATES.max_step_m
+                             and abs(next_heading) <= GATES.max_heading_rad and transverse >= MIN_GATE_WIDTH
+                             and transverse >= GATES.min_transverse_fraction*gate.width
+                             and clear_segment(here,gate.midpoint,positions))
+                    continuity=0.
+                    if valid and len(previous)>1:
+                        a=previous[:-1]; ab=previous[1:]-a
+                        f=np.clip(np.sum((gate.midpoint-a)*ab,axis=1)/np.maximum(np.sum(ab*ab,axis=1),1e-10),0.,1.)
+                        distance_to_prior = float(np.min(np.linalg.norm(a+f[:,None]*ab-gate.midpoint,axis=1)))
+                        continuity = min(GATES.continuity_distance_cap_m, distance_to_prior)
+                    transitions[key]=(valid,step,next_heading,transverse,continuity)
+                valid,step,next_heading,transverse,continuity=transitions[key]
+                bend=angle_error(heading,next_heading)
+                # Alternating staggered gates generate larger midpoint turns in a
+                # narrow passage. Normalize that small allowance by local
+                # transverse width; broad openings retain the heading prior.
+                narrow_allowance = GATES.narrow_bend_rad_per_m*(GATES.narrow_width_m-min(width,transverse))
+                bend_allowance = GATES.bend_base_rad + max(0., min(GATES.narrow_bend_cap_rad, narrow_allowance))
+                if not valid or bend > bend_allowance + GATES.bend_per_m*step:
+                    continue
+                edge = gates[target].edge
+                prior_transverse = abs(math.cos(heading)*edge[1]-math.sin(heading)*edge[0])
+                if len(ids)>1 and prior_transverse<GATES.min_prior_transverse_fraction*gates[target].width:
+                    continue
+                width_prior = previous_width if previous_width is not None else WIDTH
+                cost = (GATES.bend_penalty*bend*bend + GATES.width_change_penalty*abs(math.log(transverse/width))
+                        + GATES.continuity_penalty*step*continuity
+                        + GATES.width_prior_penalty*step*abs(math.log(transverse/width_prior)))
+                stack.append((ids+(target,),triangles|{triangle},next_heading,length+step,penalty+cost,transverse,reaches))
+    if not best_ids:
+        # Only when every full-radius path fails, compare the measured endpoints.
+        # Keep the same root-group priority, evidence checks and clearance checks.
+        chosen_group = None
+        for group,score,ids in short_paths:
+            if chosen_group is not None and group != chosen_group:
+                break
+            if score>best_score:
+                score = validated_score(ids,score,best_score)
+                if score>best_score:
+                    info['candidate_paths']+=1
+                    best_score,best_ids,chosen_group=score,ids,group
+    if not best_ids:
+        return [],[],info
+    return [rear.tolist()]+[gates[k].midpoint.tolist() for k in best_ids], [gates[k].track_ids for k in best_ids],info
+
+
+def _steering_to(target_from_rear):
+    curvature = 2*target_from_rear[1]/(target_from_rear@target_from_rear)
+    return float(np.clip(math.atan(WHEELBASE*curvature),-MAX_STEERING,MAX_STEERING))
+
+
+def pursuit(path, lookahead=LOOKAHEAD):
+    """First forward intersection of the path with the rear-axle lookahead circle."""
+    rear = np.asarray([REAR_X,0.])
+    for start, end in zip(path, path[1:]):
+        a = np.asarray(start)-rear
+        d = np.asarray(end)-np.asarray(start)
+        aa = d@d
+        b = a@d
+        disc = b*b-aa*(a@a-lookahead**2)
+        if aa <= 1e-10 or disc < 0:
+            continue
+        t = (-b+math.sqrt(disc))/aa
+        if 0 <= t <= 1:
+            target = a+t*d
+            if target[0] > PURSUIT.min_target_forward_m:
+                return _steering_to(target), (rear+target).tolist()
+    return 0., None
+
+
+def preferred_pursuit(path, lookahead=LOOKAHEAD):
+    """Use the circle intersection, or the forward endpoint of a path wholly inside it."""
+    steer,target = pursuit(path, lookahead)
+    if target is not None or len(path)<2:
+        return steer,target
+    rear = np.array([REAR_X, 0.])
+    endpoint = np.asarray(path[-1])
+    delta = endpoint-rear
+    if delta[0] > PURSUIT.min_target_forward_m and all(math.dist(rear,p)<=lookahead for p in path):
+        return _steering_to(delta),endpoint.tolist()
+    return 0.,None
+
+
+def path_preview(path):
+    """Arc length and maximum unsigned circle curvature, sampled over the preview distance."""
+    vertices = np.asarray(path,dtype=float)
+    stations = np.r_[0., np.cumsum(np.linalg.norm(np.diff(vertices,axis=0),axis=1))]
+    length = float(stations[-1])
+    distance = min(SPEED_LIMITS.preview_distance_m,length)
+    intervals = max(2,math.floor(distance/SPEED_LIMITS.preview_spacing_m))
+    query = np.linspace(0.,distance,intervals+1)
+    sampled = np.column_stack([np.interp(query,stations,vertices[:,i]) for i in range(2)])
+    a,b = np.diff(sampled,axis=0)[:-1],np.diff(sampled,axis=0)[1:]
+    cross = a[:,0]*b[:,1]-a[:,1]*b[:,0]
+    denominator = np.linalg.norm(a,axis=1)*np.linalg.norm(b,axis=1)*np.linalg.norm(a+b,axis=1)
+    curvature = np.divide(2.*np.abs(cross),denominator,out=np.zeros_like(cross),where=denominator>1e-12)
+    return length,float(np.max(curvature))
+
+
+# Visibility is short enough that missing a few frames is normal. Do not let
+# tracks from one vanished boundary renew evidence for a bilateral corridor.
+FRESH_ROW_S = ROWS.fresh_age_s
+
+
+def bilateral_evidence(path, gates, tracks, *, anchor_horizon, relaxed, previous_width, confirm_near=False):
+    """Measure gate widths and retain side anchors near the current pursuit target."""
+    by_id = {t.id:t for t in tracks}
+    sides, fresh_left, fresh_right, widths = {}, set(), set(), []
+    anchors = {}
+    row_vertices = {1:[], -1:[]}
+    first_gate_rows = {1:set(), -1:set()}
+    for i,(u,v) in enumerate(gates,1):
+        tangent = np.subtract(path[min(i+1,len(path)-1)],path[i-1])
+        norm = math.hypot(*tangent)
+        if norm < 1e-6:
+            return None
+        normal = np.array([-tangent[1],tangent[0]]) / norm
+        cross_width = float((by_id[u].mean-by_id[v].mean) @ normal)
+        left,right = (u,v) if cross_width>0 else (v,u)
+        if sides.get(left,1)!=1 or sides.get(right,-1)!=-1:
+            return None
+        sides[left],sides[right] = 1,-1
+        for side,point in ((1,left),(-1,right)):
+            line = row_vertices[side]
+            if line and line[-1] == point:
+                continue
+            if len(line)>=2 and math.dist(path[i],(REAR_X,0.))>anchor_horizon:
+                prior_edge = by_id[line[-1]].mean-by_id[line[-2]].mean
+                next_edge = by_id[point].mean-by_id[line[-1]].mean
+                along = float(prior_edge@next_edge)
+                cross = float(prior_edge[0]*next_edge[1]-prior_edge[1]*next_edge[0])
+                if (abs(cross)>ROWS.far_deviation_m*math.hypot(*prior_edge)
+                        and abs(math.atan2(cross,along))>ROWS.far_turn_rad):
+                    return None
+            line.append(point)
+        # The far end of a plausible gate path can already belong to another
+        # fold. It may guide this capture without labeling cones for future turns.
+        if math.dist(path[i],(REAR_X,0.)) <= anchor_horizon:
+            anchors[left],anchors[right] = 1,-1
+        # A visible opening beyond a gap can have no nearby side anchors.
+        # Independently confirmed points on both rows spanning its entrance
+        # can corroborate a width change. A sharply oblique root cannot.
+        if math.dist(path[i],path[1])<=ROWS.entrance_radius_m:
+            for side,point in ((1,left),(-1,right)):
+                if by_id[point].hits>=TRACKING.confirmed_hits and by_id[point].unseen<=FRESH_ROW_S:
+                    first_gate_rows[side].add(point)
+        if by_id[left].unseen <= FRESH_ROW_S:
+            fresh_left.add(left)
+        if by_id[right].unseen <= FRESH_ROW_S:
+            fresh_right.add(right)
+        if by_id[left].unseen <= FRESH_ROW_S and by_id[right].unseen <= FRESH_ROW_S:
+            widths.append(abs(cross_width))
+    if min(len(fresh_left),len(fresh_right)) < ROWS.min_fresh_per_side or not widths:
+        return None
+    width = float(np.median(widths))
+    if relaxed and previous_width is not None and abs(width-previous_width) > ROWS.width_jump_m:
+        # A sudden change needs independent evidence on both nearby rows.
+        # Far cones alone can imitate a narrower lane across a tight hairpin.
+        near_count = min(len(fresh_left.intersection(anchors)),len(fresh_right.intersection(anchors)))
+        if near_count < ROWS.width_jump_min_anchors_per_side:
+            dx = path[1][0]-REAR_X
+            if (abs(path[1][1]) > ROWS.entrance_max_lateral_per_m*dx
+                    or min(map(len,first_gate_rows.values())) < ROWS.entrance_min_confirmed_per_side):
+                return None
+    if confirm_near and any(sum(by_id[i].hits>=TRACKING.confirmed_hits and i in anchors for i in group)
+                            < ROWS.transition_min_anchors_per_side for group in (fresh_left,fresh_right)):
+        return None
+    return anchors,width
+
+
+def fitted_boundary(points):
+    """Robust local quadratic in chord station; return fitted positions and headings."""
+    station = np.r_[0.,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))]
+    fitted, angles = [], []
+    window = BOUNDARY.fit_window_points
+    for i,s in enumerate(station):
+        start = max(0,min(i-window//2,len(points)-window))
+        chosen = slice(start,min(len(points),start+window))
+        u = station[chosen]-s
+        design = np.column_stack((np.ones_like(u),u,u*u))
+        coeff = np.linalg.lstsq(design,points[chosen],rcond=None)[0]
+        if len(u)>3:
+            residual = np.linalg.norm(points[chosen]-design@coeff,axis=1)
+            scale = BOUNDARY.fit_residual_scale_m
+            weights = np.sqrt(scale/np.maximum(scale,residual))
+            coeff = np.linalg.lstsq(design*weights[:,None],points[chosen]*weights[:,None],rcond=None)[0]
+        fitted.append(coeff[0])
+        angles.append(math.atan2(coeff[1,1],coeff[1,0]))
+    return np.asarray(fitted),np.asarray(angles)
+
+
+def boundary_chains(tracks):
+    """Build a bounded set of longitudinal chains; a displaced cone may be skipped."""
+    chains = []
+    for j,t in enumerate(tracks):
+        x,y = t.mean
+        options = [(0.,(j,),0.)] if x<=BOUNDARY.chain_start_max_x_m else []
+        for i in range(j-1,-1,-1):
+            dx,dy = t.mean-tracks[i].mean
+            if dx > BOUNDARY.chain_max_gap_m:
+                break
+            gap = math.hypot(dx,dy)
+            heading = math.atan2(dy,dx)
+            if (dx < BOUNDARY.chain_min_dx_m or not BOUNDARY.chain_min_gap_m <= gap <= BOUNDARY.chain_max_gap_m
+                    or abs(heading) > BOUNDARY.chain_max_heading_rad):
+                continue
+            for score,ids,old_heading in chains[i]:
+                bend = angle_error(heading,old_heading)
+                max_bend = (BOUNDARY.chain_initial_bend_rad if len(ids)==1
+                            else BOUNDARY.chain_bend_base_rad + BOUNDARY.chain_bend_rad_per_m*gap)
+                if bend > max_bend:
+                    continue
+                # An extra independent cone helps, but a lateral excursion to
+                # include a displaced one costs more than skipping that point.
+                extended_score = (score + BOUNDARY.chain_point_reward + BOUNDARY.chain_gap_reward*gap
+                                  - BOUNDARY.chain_bend_penalty*bend*bend)
+                options.append((extended_score,ids+(j,),heading))
+        options.sort(key=lambda c:c[0],reverse=True)
+        chains.append(options[:BOUNDARY.chains_per_endpoint])
+    candidates = [option for endings in chains for option in endings if len(option[1])>=BOUNDARY.min_chain_points]
+    return sorted(candidates,key=lambda c:c[0],reverse=True)
+
+
+def single_boundary(tracks, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(), allow_cold=False, sweep_distance=None):
+    """Fit a measured row, then test both inward offsets against the vehicle and history."""
+    sweep_distance = lookahead if sweep_distance is None else sweep_distance
+    ordered = sorted((t for t in tracks if BOUNDARY.min_x_m <= t.mean[0] <= BOUNDARY.max_x_m
+                      and abs(t.mean[1]) < BOUNDARY.max_abs_y_m and t.unseen <= BOUNDARY.max_unseen_s),
+                     key=lambda t:t.mean[0])
+    rear = np.array([REAR_X,0.])
+    obstacles = np.array([t.mean for t in tracks])
+    prior_target = preferred_pursuit(previous,lookahead)[1] if len(previous)>1 else None
+    full_candidates, short_candidates = [], []
+    for chain_score,indices,_ in boundary_chains(ordered):
+        chain = [ordered[i] for i in indices]
+        ids = [t.id for t in chain]
+        fresh = [t.id for t in chain if t.hits>=TRACKING.confirmed_hits and t.unseen<=FRESH_ROW_S]
+        anchors = [i for i in ids if i in sides]
+        if (len(fresh) < BOUNDARY.min_fresh_points
+                or (not anchors and (not allow_cold or len(fresh) < BOUNDARY.cold_min_fresh_points))):
+            continue
+        positions = np.array([t.mean for t in chain])
+        if np.linalg.norm(positions[-1]-positions[0]) < BOUNDARY.min_span_m:
+            continue
+        fitted,heading = fitted_boundary(positions)
+        normals = np.column_stack((-np.sin(heading),np.cos(heading)))
+        # With no inherited track IDs we assume a vehicle facing along the
+        # corridor. The signed distance to the *near row tangent*, not the
+        # sign of curvature or of far-away cones, determines its plausible side.
+        separation = float((fitted[0]-rear)@normals[0])
+        for side in (-1,1):
+            if any(sides[i]!=side for i in anchors):
+                continue
+            if not anchors and not (BOUNDARY.cold_min_separation_m <= side*separation <= offset+BOUNDARY.cold_separation_extra_m
+                                    and abs(heading[0]) <= BOUNDARY.cold_max_heading_rad):
+                continue
+            centers = fitted-side*offset*normals
+            ahead = centers[centers[:,0]>REAR_X+BOUNDARY.min_ahead_of_rear_m]
+            if (len(ahead)<BOUNDARY.min_ahead_points or ahead[0,0]>BOUNDARY.first_center_max_x_m
+                    or np.any(np.diff(ahead[:,0])<=BOUNDARY.min_center_dx_m)):
+                continue
+            path = np.vstack((rear,ahead))
+            steer,target = preferred_pursuit(path,lookahead)
+            if target is None or not clear_pursuit_arc(steer,sweep_distance,obstacles):
+                continue
+            if not all(clear_segment(a,b,obstacles) for a,b in zip(path,path[1:])):
+                continue
+            deviation = abs(target[1]-(prior_target[1] if prior_target else 0.))
+            # Rank coverage, fit and continuity before preferring a farther end.
+            error = float(np.mean(np.linalg.norm(fitted-positions,axis=1)))
+            score = (chain_score + BOUNDARY.anchor_reward*min(BOUNDARY.rewarded_anchor_cap,len(anchors))
+                     - BOUNDARY.separation_penalty*abs(separation-side*offset)
+                     - BOUNDARY.target_shift_penalty*deviation - BOUNDARY.fit_error_penalty*error)
+            candidates = full_candidates if any(math.dist(rear,p)>=lookahead for p in ahead) else short_candidates
+            candidates.append((score,steer,side,ids,anchors,fresh,fitted,heading,centers,path))
+    candidates = full_candidates or short_candidates
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x:x[0],reverse=True)
+    score,steer,side,ids,anchors,fresh,fitted,heading,centers,path = candidates[0]
+    if any(c[2]!=side and (not allow_cold or (c[0]>score-BOUNDARY.ambiguous_score_gap
+                                              and abs(c[1]-steer)>BOUNDARY.ambiguous_steering_gap_rad))
+           for c in candidates[1:]):
+        return None
+    return dict(path=path.tolist(),boundary_side="left" if side>0 else "right",boundary_track_ids=ids,
+                side_anchor_ids=anchors,fresh_boundary_ids=fresh,boundary_source="history" if anchors else "cold_geometry",
+                boundary_fit_points=fitted.tolist(),boundary_tangents_rad=heading.tolist(),inferred_centers=centers.tolist())
+
+
+@dataclass
+class SupportedPath:
+    """Original landmarks and remaining vertices, expressed in the last capture's frame."""
+    mode: str
+    sides: dict
+    anchors: dict
+    vertices: np.ndarray
+    age_s: float = 0.
+
+    @classmethod
+    def from_decision(cls, mode, sides, path, tracks):
+        anchors = {t.id: t.mean.copy() for t in tracks if t.id in sides and
+                   t.hits >= TRACKING.confirmed_hits and
+                   np.linalg.eigvalsh(t.covariance)[-1] <= PARAMS.continuation.max_sigma_m**2}
+        if len(anchors) < 2 or len(anchors) != len(sides):
+            return None
+        return cls(mode, sides.copy(), anchors, np.array(path[1:], dtype=float))
+
+    def follow(self, d, dt, speed, measurements, tracks, lookahead, sweep_distance):
+        limits = PARAMS.continuation
+        self.age_s += dt
+        if self.age_s > limits.max_duration_s + 1e-10 or speed <= PARAMS.recovery.still_max_speed_m_s:
+            return None
+        r = rotation(-d[2])
+        self.anchors = {i: r @ (xy-d[:2]) for i, xy in self.anchors.items()}
+        self.vertices = (self.vertices-d[:2]) @ r.T
+        forward = np.flatnonzero(self.vertices[:, 0] > REAR_X)
+        if not len(forward):
+            return None
+        self.vertices = self.vertices[forward[0]:]
+        rear = np.array([REAR_X, 0.])
+        path = np.vstack((rear, self.vertices))
+        current = {t.id:t for t in tracks}
+        ids = sorted(self.anchors.keys() & measurements.keys() & current.keys())
+        if len(ids) < 2 or (self.mode == "bilateral_delaunay" and {self.sides[i] for i in ids} != {-1, 1}):
+            return None
+        sigma = math.sqrt(max(np.linalg.eigvalsh(current[i].covariance)[-1] for i in ids))
+        residual = max(math.dist(measurements[i], self.anchors[i]) for i in ids)
+        if sigma > limits.max_sigma_m or residual > limits.max_residual_m:
+            return None
+        tau = dt + FOOTPRINT.command_transit_s
+        brake = VEHICLE.brake_m_s2
+        distance = math.dist(rear, path[-1])
+        if speed*tau + speed**2/(2*brake) > distance:
+            return None
+        steer, target = preferred_pursuit(path, lookahead)
+        positions = np.array([t.mean for t in tracks])
+        if (target is None or not clear_pursuit_arc(steer, sweep_distance, positions)
+                or any(not clear_segment(a, b, positions) for a, b in zip(path, path[1:])
+                       if np.linalg.norm(b-a) > 1e-9)):
+            return None
+        stop_limit = math.sqrt((brake*tau)**2 + 2*brake*distance) - brake*tau
+        return dict(path=path.tolist(), path_mode="path_continuation", reason="supported_path_continuation",
+                    continuation_age_s=self.age_s, continuation_source_mode=self.mode,
+                    continuation_support_ids=sorted(self.anchors), continuation_current_ids=ids,
+                    continuation_observations=[dict(id=i, xy=measurements[i].tolist()) for i in ids],
+                    continuation_max_sigma_m=sigma, continuation_match_residual_m=residual,
+                    continuation_speed_limit_m_s=min(limits.max_speed_m_s, stop_limit))
+
+
+class Policy:
+    def __init__(self, speed_m_s=SPEED, adaptive=PARAMS.modes.adaptive, *,
+                 offset_mode=PARAMS.modes.offset_mode, boundary_offset_m=BOUNDARY.fixed_offset_m,
+                 max_motion_rates=None, continuation_enabled=PARAMS.continuation.enabled):
+        if not math.isfinite(speed_m_s) or not 0 < speed_m_s <= VEHICLE.max_command_speed_m_s:
+            raise ValueError(f"cruise speed must be in (0, {VEHICLE.max_command_speed_m_s:g}] m/s")
+        self.speed_m_s = float(speed_m_s)
+        self.max_motion_rates = max_motion_rates
+        self.continuation_enabled = continuation_enabled
+        self.supported_path = None
+        self.adaptive = bool(adaptive)
+        if offset_mode not in ("fixed","remembered"):
+            raise ValueError("offset mode must be fixed or remembered")
+        if not math.isfinite(boundary_offset_m) or boundary_offset_m<=0.:
+            raise ValueError("boundary offset must be positive and finite")
+        self.offset_mode = offset_mode
+        self.default_offset = float(boundary_offset_m)
+        self.remembered_width = None
+        self.tracks = []
+        self.next_id = 1
+        self.previous_path = np.empty((0,2))
+        self.previous_mode = "none"
+        self.time_since_observation = math.inf
+        self.sides = {}
+        self.since_bilateral_s = self.since_bilateral_m = math.inf
+
+    def accepts_delta(self, delta, dt):
+        """Test one capture's SE(2) increment against this cone map's motion envelope."""
+        d = np.asarray(delta, dtype=float)
+        if d.shape != (3,) or not np.all(np.isfinite(d)) or not 0 < dt <= TRACKING.max_dt_s:
+            return False
+        distance, yaw = TRACKING.max_delta_m, TRACKING.max_delta_yaw_rad
+        if self.max_motion_rates is not None:
+            speed_m_s, yaw_rad_s = self.max_motion_rates
+            distance = max(distance, speed_m_s * dt)
+            yaw = max(yaw, yaw_rad_s * dt)
+        return math.hypot(*d[:2]) <= distance and abs(d[2]) <= yaw
+
+    def step(self, delta, observations, dt=TRACKING.default_dt_s, delta_cov=None, *, uncompensated_speed_m_s=None,
+             tracking_only=False):
+        """Update once per stereo/VO capture. delta=None denotes lost relative pose.
+
+        Observations are a sequence of detected ground-plane (x,y) positions
+        in this capture's base. Output speed and front road-wheel angle are in
+        m/s and radians. The returned path and track covariances share that base.
+        A manual display may request tracking_only to finish after the Kalman update.
+        """
+        offset = (self.remembered_width/2 if self.offset_mode=="remembered" and self.remembered_width is not None
+                  else self.default_offset)
+        reply = dict(boundary_offset_mode=self.offset_mode,boundary_offset_m=offset,
+                     measured_width_m=None,remembered_width_m=self.remembered_width,speed_m_s=0., steering_rad=0., state="stopped", reason="", tracks=[], path=[],
+                     adaptive=self.adaptive, cruise_speed_m_s=self.speed_m_s, lookahead_m=LOOKAHEAD,
+                     preferred_lookahead_m=LOOKAHEAD, lookahead_speed_limit_m_s=None, target_speed_limit_m_s=None,
+                     preview_curvature_per_m=None, vo_speed_m_s=None, control_dt_s=dt,
+                     path_length_m=None, pursuit_curvature_per_m=None, curve_speed_limit_m_s=None,
+                     horizon_speed_limit_m_s=None, accel_speed_limit_m_s=None,
+                     gate_track_ids=[], path_mode="none", candidate_paths=0, candidate_gates=0, triangles=0, target=None,
+                     matched_observations=0, new_tracks=0, accepted_observations=0)
+        d = np.asarray(delta,dtype=float)
+        uncompensated = uncompensated_speed_m_s is not None
+        reply.update(ego_compensation=not uncompensated, speed_reference_m_s=None)
+        if uncompensated:
+            if (delta is not None or not math.isfinite(uncompensated_speed_m_s)
+                    or not 0 <= uncompensated_speed_m_s <= VEHICLE.max_command_speed_m_s):
+                raise ValueError("uncompensated mode requires no ego delta and a valid previous command")
+            d = np.zeros(3)
+        if not self.accepts_delta(d, dt):
+            self.supported_path = None
+            self.remembered_width = None
+            reply.update(remembered_width_m=None,boundary_offset_m=self.default_offset)
+            self.tracks.clear()
+            self.sides.clear()
+            self.since_bilateral_s = self.since_bilateral_m = math.inf
+            self.previous_path = np.empty((0,2))
+            self.time_since_observation = math.inf
+            reply["reason"] = "missing_or_discontinuous_vo"
+            return reply
+        if delta_cov is None:
+            length = math.hypot(*d[:2])
+            q = np.diag([(TRACKING.delta_x_std_base_m + TRACKING.delta_x_std_per_m*length)**2,
+                         (TRACKING.delta_y_std_base_m + TRACKING.delta_y_std_per_m*length)**2,
+                         (TRACKING.delta_yaw_std_base_rad + TRACKING.delta_yaw_std_per_rad*abs(d[2])
+                          + TRACKING.delta_yaw_std_rad_per_m*length)**2])
+        else:
+            q = np.asarray(delta_cov,dtype=float)
+            if (q.shape != (3,3) or not np.all(np.isfinite(q)) or
+                not np.allclose(q,q.T,atol=1e-9) or np.linalg.eigvalsh(q).min() < -1e-9 or
+                np.any(np.diag(q) > [TRACKING.max_delta_xy_std_m**2, TRACKING.max_delta_xy_std_m**2,
+                                     TRACKING.max_delta_yaw_std_rad**2])):
+                return self.step(None, [], dt)
+        # VO reports the base midpoint. Move that displacement to the rear
+        # axle, where bicycle-model speed and pure-pursuit curvature are defined.
+        rear_dx = d[0]+REAR_X*(math.cos(d[2])-1.)
+        rear_dy = d[1]+REAR_X*math.sin(d[2])
+        speed = uncompensated_speed_m_s if uncompensated else math.hypot(rear_dx,rear_dy)/dt
+        lookahead = LOOKAHEAD
+        if self.adaptive:
+            requested = PURSUIT.adaptive_min_lookahead_m + PURSUIT.adaptive_lookahead_time_s*speed
+            lookahead = min(PURSUIT.adaptive_max_lookahead_m, max(PURSUIT.adaptive_min_lookahead_m, requested))
+        reply.update(lookahead_m=lookahead, preferred_lookahead_m=lookahead,
+                     vo_speed_m_s=None if uncompensated else speed, speed_reference_m_s=speed)
+        for t in self.tracks:
+            t.mean, t.covariance = predict(t.mean,t.covariance,d,q)
+            t.unseen += dt
+        prior = (self.previous_path-d[:2]) @ rotation(-d[2]).T
+        obs = []
+        for point in observations:
+            z = np.asarray(point,dtype=float)
+            if (z.shape != (2,) or not np.all(np.isfinite(z))
+                    or not TRACKING.observation_min_x_m <= z[0] <= TRACKING.observation_max_x_m
+                    or abs(z[1]) > TRACKING.observation_max_abs_y_m):
+                continue
+            if any(np.linalg.norm(z-previous)<TRACKING.duplicate_distance_m for previous,_ in obs):
+                continue
+            obs.append((z,observation_noise(*z)))
+        pairs = associate([(t.mean,t.covariance) for t in self.tracks],obs)
+        continuation_active = self.continuation_enabled and not uncompensated and not tracking_only
+        measurements = {self.tracks[i].id:obs[j][0] for i,j in pairs} if continuation_active else {}
+        for i,j in pairs:
+            t = self.tracks[i]
+            z,r = obs[j]
+            gain = np.linalg.solve(t.covariance+r,t.covariance.T).T
+            t.mean = t.mean+gain@(z-t.mean)
+            # Joseph form maintains symmetry and positive semidefiniteness.
+            residual = np.eye(2)-gain
+            t.covariance = residual @ t.covariance @ residual.T + gain @ r @ gain.T
+            t.hits += 1
+            t.unseen = 0.
+        used = {j for _,j in pairs}
+        for j,(z,r) in enumerate(obs):
+            if j not in used:
+                self.tracks.append(Track(self.next_id,z.copy(),r.copy()))
+                self.next_id += 1
+        self.tracks = [
+            t for t in self.tracks
+            if t.unseen <= (TRACKING.confirmed_ttl_s if t.hits>=TRACKING.confirmed_hits else TRACKING.tentative_ttl_s)
+            and TRACKING.track_min_x_m <= t.mean[0] <= TRACKING.track_max_x_m
+            and abs(t.mean[1]) <= TRACKING.track_max_abs_y_m
+            and np.linalg.eigvalsh(t.covariance).max() <= TRACKING.track_max_std_m**2
+        ]
+        self.time_since_observation = 0. if obs else self.time_since_observation+dt
+        reply.update(matched_observations=len(pairs),new_tracks=len(obs)-len(pairs),accepted_observations=len(obs),
+                     tracks=[dict(id=t.id,xy=t.mean.tolist(),covariance=t.covariance.tolist(),hits=t.hits,
+                                  unseen_s=t.unseen) for t in self.tracks])
+        if tracking_only:
+            self.supported_path = None
+            return reply
+        self.since_bilateral_s += dt
+        travel = speed*dt if uncompensated else math.hypot(*d[:2])
+        self.since_bilateral_m += travel
+        if self.time_since_observation > TRACKING.observation_timeout_s:
+            self.supported_path = None
+            self.previous_path = np.empty((0,2))
+            reply["reason"] = "no_recent_cone_observations"
+            return reply
+        active_ids = {t.id for t in self.tracks}
+        self.sides = {i:s for i,s in self.sides.items() if i in active_ids}
+        local = [t for t in self.tracks if GATES.local_min_x_m < t.mean[0] < HORIZON+GATES.local_horizon_extension_m
+                 and abs(t.mean[1]) < GATES.local_max_abs_y_m]
+        anchor_horizon = lookahead + ROWS.anchor_extension_m
+        # Sweep through one capture, command transit and braking at the plant's limit.
+        # Include both measured speed and the fastest next speed the controller can request.
+        next_speed = min(self.speed_m_s,speed+SPEED_LIMITS.max_accel_m_s2*dt) if self.adaptive else self.speed_m_s
+        sweep_speed = max(speed,next_speed)
+        sweep_distance = max(FOOTPRINT.min_sweep_m, sweep_speed*(dt+FOOTPRINT.command_transit_s)
+                             + sweep_speed**2/(2*VEHICLE.brake_m_s2))
+        path,gates,info = select_path(local,prior,lookahead,previous_width=self.remembered_width,
+                                     continuing_row=self.previous_mode=="single_boundary",sweep_distance=sweep_distance,
+                                     prior_sides=self.sides if self.since_bilateral_s<=ROWS.side_memory_s else None)
+        reply.update(info)
+        steer,target = preferred_pursuit(path,lookahead)
+        support_sides = {}
+        if target is not None:
+            sides,width = bilateral_evidence(path,gates,local,anchor_horizon=anchor_horizon,
+                                            relaxed=True,previous_width=self.remembered_width)
+            self.sides.update(sides)
+            support_sides = sides
+            self.since_bilateral_s = self.since_bilateral_m = 0.
+            alpha = -math.expm1(-dt/ROWS.width_memory_time_s)
+            self.remembered_width = width if self.remembered_width is None else self.remembered_width+alpha*(width-self.remembered_width)
+            reply.update(path=path,gate_track_ids=gates,path_mode="bilateral_delaunay",measured_width_m=width,
+                         remembered_width_m=self.remembered_width,side_anchor_horizon_m=anchor_horizon,
+                         gate_search="unified",boundary_offset_m=self.remembered_width/2 if self.offset_mode=="remembered" else self.default_offset)
+        else:
+            continuation = single_boundary(local,self.sides,lookahead,offset=offset,previous=prior,allow_cold=True,
+                                           sweep_distance=sweep_distance)
+            if continuation:
+                path = continuation["path"]
+                steer,target = preferred_pursuit(path,lookahead)
+                side = 1 if continuation["boundary_side"]=="left" else -1
+                support_sides = {i:side for i in continuation["boundary_track_ids"]}
+                self.sides.update(support_sides)
+                reply.update(continuation,path_mode="single_boundary",
+                             since_bilateral_s=self.since_bilateral_s if math.isfinite(self.since_bilateral_s) else None,
+                             since_bilateral_m=self.since_bilateral_m if math.isfinite(self.since_bilateral_m) else None)
+        if continuation_active and target is not None:
+            self.supported_path = SupportedPath.from_decision(reply["path_mode"], support_sides, path, self.tracks)
+        elif continuation_active and self.supported_path is not None:
+            bridge = self.supported_path.follow(d, dt, speed, measurements, self.tracks, lookahead, sweep_distance)
+            if bridge is not None:
+                reply.update(bridge)
+                path = bridge["path"]
+                steer, target = preferred_pursuit(path, lookahead)
+        else:
+            self.supported_path = None
+        if target is None:
+            self.supported_path = None
+            self.previous_path = np.empty((0,2))
+            reply["reason"] = "insufficient_forward_corridor"
+            return reply
+        if reply["path_mode"] != "path_continuation":
+            self.previous_mode = reply["path_mode"]
+        self.previous_path = np.asarray(path)
+        length, preview_curvature = path_preview(path)
+        radius = math.dist((REAR_X, 0.), target)
+        if math.isclose(radius, lookahead, rel_tol=0., abs_tol=1e-10):
+            radius = lookahead  # The circle intersection is exact up to floating-point roundoff.
+        pursuit_curvature = 2.*target[1]/radius**2
+        # Preserve the nominal preview time when the last supported point lies closer.
+        lookahead_limit = self.speed_m_s * min(1., radius/lookahead)
+        target_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_s2 /
+                                 max(abs(pursuit_curvature), SPEED_LIMITS.curvature_floor_per_m))
+        command_speed = min(lookahead_limit, target_limit)
+        if self.adaptive:
+            curvature = max(preview_curvature,abs(pursuit_curvature),SPEED_LIMITS.curvature_floor_per_m)
+            curve_limit = math.sqrt(SPEED_LIMITS.max_lateral_accel_m_s2/curvature)
+            braking_distance = max(SPEED_LIMITS.min_braking_distance_m, length-SPEED_LIMITS.horizon_reserve_m)
+            horizon_limit = math.sqrt(2*SPEED_LIMITS.horizon_brake_m_s2*braking_distance)
+            accel_limit = speed+SPEED_LIMITS.max_accel_m_s2*dt
+            command_speed = min(command_speed,curve_limit,horizon_limit,accel_limit)
+            reply.update(curve_speed_limit_m_s=curve_limit,horizon_speed_limit_m_s=horizon_limit,
+                         accel_speed_limit_m_s=accel_limit)
+        if reply["path_mode"] == "path_continuation":
+            command_speed = min(command_speed, reply["continuation_speed_limit_m_s"])
+        else:
+            reply["reason"] = "supported_gate_path" if reply["path_mode"]=="bilateral_delaunay" else "supported_boundary_row"
+        reply.update(speed_m_s=command_speed,steering_rad=steer,target=target,state="driving",footprint_sweep_m=sweep_distance,
+                     lookahead_m=radius, lookahead_speed_limit_m_s=lookahead_limit, target_speed_limit_m_s=target_limit,
+                     path_length_m=length,preview_curvature_per_m=preview_curvature,
+                     pursuit_curvature_per_m=pursuit_curvature)
+        return reply
