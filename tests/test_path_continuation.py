@@ -18,7 +18,7 @@ class ContinuedGeometry(unittest.TestCase):
         return car, result
 
     def unavailable(self):
-        self.enterContext(patch('cone_policy.policy.select_path', return_value=([], [], {})))
+        self.enterContext(patch('cone_policy.policy._search_gate_paths', return_value=(None, {})))
         self.enterContext(patch('cone_policy.policy.single_boundary', return_value=None))
 
     def test_reuses_only_a_moving_verified_endpoint(self):
@@ -28,6 +28,7 @@ class ContinuedGeometry(unittest.TestCase):
             observations = self.landmarks - [.02 + i*.01, 0.]
             got = car.step([.01, 0., 0.], observations, .05)
             self.assertEqual(got['path_mode'], 'path_continuation')
+            self.assertEqual(got['cone_contact']['selected_sweep'], 'clear')
             np.testing.assert_allclose(got['path'][-1], np.array(last['path'][-1]) - [i*.01, 0.])
             self.assertAlmostEqual(got['continuation_age_s'], i*.05)
             self.assertGreater(got['speed_m_per_s'], 0.)
@@ -59,7 +60,10 @@ class ContinuedGeometry(unittest.TestCase):
         self.unavailable()
         points = self.landmarks - [.03, 0.]
         obstructed = np.vstack((points, [.25, 0.]))
-        self.assertEqual(cars[0].step([.01, 0., 0.], obstructed, .05)['state'], 'stopped')
+        blocked = cars[0].step([.01, 0., 0.], obstructed, .05)
+        self.assertEqual(blocked['state'], 'stopped')
+        self.assertEqual(blocked['cone_contact']['rejected_sweeps']['cone_center_in_footprint'], 1)
+        self.assertIsNone(blocked['cone_contact']['selected_sweep'])
         # At 2 m/s the car cannot brake inside this short path even at zero command delay.
         self.assertEqual(cars[1].step([.10, 0., 0.], self.landmarks - [.12, 0.], .05)['state'], 'stopped')
         self.assertEqual(cars[2].step(None, points, .05)['state'], 'stopped')
@@ -67,7 +71,7 @@ class ContinuedGeometry(unittest.TestCase):
 
     def test_normal_acquisition_takes_precedence(self):
         car, _ = self.acquired()
-        with patch('cone_policy.policy.select_path', return_value=([], [], {})), patch('cone_policy.policy.single_boundary', return_value=None):
+        with patch('cone_policy.policy._search_gate_paths', return_value=(None, {})), patch('cone_policy.policy.single_boundary', return_value=None):
             self.assertEqual(car.step([.01, 0., 0.], self.landmarks - [.03, 0.], .05)['path_mode'], 'path_continuation')
         self.assertEqual(car.step([.01, 0., 0.], self.landmarks - [.04, 0.], .05)['path_mode'], 'bilateral_delaunay')
 

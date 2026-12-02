@@ -162,8 +162,16 @@ def clear_segment(start, end, positions):
     return bool(np.all(np.einsum("ij,ij->i",offset,offset) >= MIN_CONE_CLEARANCE**2))
 
 
-def clear_pursuit_arc(steer, length, positions):
-    """Sweep the commanded constant-steering body over a rear-axle travel distance.
+def clear_pursuit_arc(steer, length, positions, *, rejected_sweeps=None):
+    """Check the footprint and optionally tally the geometric reason for a veto."""
+    contact = _sweep_contact(steer, length, positions)
+    if contact != "clear" and rejected_sweeps is not None:
+        rejected_sweeps[contact] += 1
+    return contact == "clear"
+
+
+def _sweep_contact(steer, length, positions):
+    """Sweep the candidate constant-steering body over a rear-axle travel distance.
 
     Camera/plant errors and steering lag are evaluated separately. Between
     samples a body point moves at most ds*(1 + r*abs(curvature)). Refine only
@@ -176,11 +184,17 @@ def clear_pursuit_arc(steer, length, positions):
         dx = np.maximum.reduce([np.zeros(len(positions)),REAR_X-VEHICLE.rear_overhang_m-positions[:,0],
                                 positions[:,0]-(REAR_X+length+FRONT_FROM_REAR_M)])
         dy = np.maximum(np.abs(positions[:,1])-VEHICLE.half_width_m,0.)
-        return bool(np.all(dx*dx+dy*dy >= VEHICLE.cone_radius_m**2))
+        distance_squared = np.min(dx*dx+dy*dy, initial=math.inf)
+        if distance_squared >= VEHICLE.cone_radius_m**2:
+            return "clear"
+        if distance_squared == 0.:
+            return "cone_center_in_footprint"
+        return "possible_flange_brush" if distance_squared > 0. else "clearance_uncertain"
     search_radius = length + radius + math.ceil(VEHICLE.cone_radius_m*1000)/1000
     nearby = positions[np.hypot(positions[:,0]-REAR_X,positions[:,1]) <= search_radius]
     if not len(nearby):
-        return True
+        return "clear"
+    flange_overlap = False
     for spacing in FOOTPRINT.sweep_spacings_m:
         n = max(1,math.ceil(length/spacing))
         yaw = np.linspace(0.,curvature*length,n+1)
@@ -191,15 +205,44 @@ def clear_pursuit_arc(steer, length, positions):
         across = dy*co-dx*si
         gx = np.maximum(np.maximum(-VEHICLE.rear_overhang_m-along,along-FRONT_FROM_REAR_M),0.)
         gy = np.maximum(np.abs(across)-VEHICLE.half_width_m,0.)
-        clearance = math.sqrt(float(np.min(gx*gx+gy*gy)))-VEHICLE.cone_radius_m
-        if clearance<=0.:
-            return False
-        if clearance>length/(2*n)*(1.+radius*abs(curvature)):
-            return True
-    return False
+        center_distance = math.sqrt(float(np.min(gx*gx+gy*gy)))
+        if center_distance == 0.:
+            return "cone_center_in_footprint"
+        clearance = center_distance - VEHICLE.cone_radius_m
+        flange_overlap = flange_overlap or clearance <= 0.
+        sampling_bound = length/(2*n)*(1.+radius*abs(curvature))
+        if flange_overlap:
+            # Finer grids need not contain the earlier witness. Keep the veto;
+            # call it a possible brush only if all centres clear the continuous arc.
+            if center_distance > sampling_bound:
+                return "possible_flange_brush"
+        elif clearance > sampling_bound:
+            return "clear"
+    return "clearance_uncertain"
 
 
-def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width=None, continuing_row=False, sweep_distance=None, prior_sides=None):
+@dataclass
+class _GatePath:
+    path: list
+    gate_cone_ids: list
+    steering: float
+    target: list
+    sides: dict
+    width: float
+
+
+def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width=None, continuing_row=False,
+                sweep_distance=None, prior_sides=None):
+    """Return the accepted Delaunay path, gate IDs and search diagnostics."""
+    winner, info = _search_gate_paths(cone_estimates, previous, lookahead, previous_width=previous_width,
+                                     continuing_row=continuing_row, sweep_distance=sweep_distance, prior_sides=prior_sides)
+    if winner is None:
+        return [], [], info
+    return winner.path, winner.gate_cone_ids, info
+
+
+def _search_gate_paths(cone_estimates, previous, lookahead, *, previous_width=None, continuing_row=False,
+                       sweep_distance=None, prior_sides=None, rejected_sweeps=None):
     """Search forward paths through neighbouring triangles, validating each prospective winner.
 
     Width is measured normal to travel. A gradual change costs little and a
@@ -223,40 +266,47 @@ def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width
                 and clear_segment(rear,gate.midpoint,positions)):
             roots.append((math.hypot(dx,dy),key))
     if not roots:
-        return [],[],info
+        return None, info
     roots.sort()
     prior_target = preferred_pursuit(previous,lookahead)[1] if len(previous)>1 else None
     group_end = roots[0][0] + GATES.root_distance_group_m
-    best_score, best_ids = -math.inf, ()
+    best_score, winner = -math.inf, None
     transitions = {}
     by_id = {estimate.cone_id: estimate for estimate in cone_estimates}
     short_paths = []
 
-    def validated_score(ids, score, incumbent):
+    def consider(ids, score):
+        nonlocal best_score, winner
         path = [rear.tolist()]+[gates[k].midpoint.tolist() for k in ids]
         steer,target = preferred_pursuit(path,lookahead)
         if target is None:
-            return -math.inf
+            return False
         shift = abs(target[1]-prior_target[1]) if prior_target else 0.
         score -= GATES.target_shift_penalty*shift
-        if score <= incumbent or not clear_pursuit_arc(steer,sweep_distance,positions):
-            return -math.inf
-        evidence = bilateral_evidence(path,[gates[k].cone_ids for k in ids],cone_estimates,
+        if score <= best_score or not clear_pursuit_arc(steer, sweep_distance, positions, rejected_sweeps=rejected_sweeps):
+            return False
+        gate_cone_ids = [gates[k].cone_ids for k in ids]
+        evidence = bilateral_evidence(path,gate_cone_ids,cone_estimates,
                     anchor_horizon=lookahead+ROWS.anchor_extension_m,relaxed=True,
                     previous_width=previous_width,confirm_near=continuing_row and shift>ROWS.transition_shift_m)
         if evidence is None:
-            return -math.inf
+            return False
+        sides, width = evidence
         if prior_sides:
-            anchors,_ = evidence
             conflicts = sum(cone_id in prior_sides and prior_sides[cone_id] != side
                             and by_id[cone_id].unseen <= FRESH_ROW_S
-                            for cone_id, side in anchors.items())
+                            for cone_id, side in sides.items())
             score -= GATES.side_conflict_penalty*conflicts
-        return score
+        if score > best_score:
+            winner = _GatePath(path, gate_cone_ids, steer, target, sides, width)
+            best_score = score
+            info['best_path_update_count'] += 1
+            return True
+        return False
 
     for distance,start in roots:
         if distance>group_end:
-            if best_ids:
+            if winner is not None:
                 break
             group_end = distance + GATES.root_distance_group_m
         root=gates[start]
@@ -273,13 +323,10 @@ def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width
             if len(ids) >= GATES.min_path_gates and length-distance >= GATES.min_length_after_root_m:
                 score = min(length,HORIZON) + GATES.gate_reward*len(ids) - penalty
                 if not reaches:
-                    if not best_ids:
+                    if winner is None:
                         short_paths.append((group_end,score,ids))
                 elif score>best_score:
-                    score = validated_score(ids,score,best_score)
-                    if score>best_score:
-                        info['best_path_update_count']+=1
-                        best_score,best_ids=score,ids
+                    consider(ids, score)
             if length>=HORIZON:
                 continue
             for triangle,target in adjacent[ids[-1]]:
@@ -322,21 +369,16 @@ def select_path(cone_estimates, previous, lookahead=LOOKAHEAD, *, previous_width
                         + GATES.continuity_penalty*step*continuity
                         + GATES.width_prior_penalty*step*abs(math.log(transverse/width_prior)))
                 stack.append((ids+(target,),triangles|{triangle},next_heading,length+step,penalty+cost,transverse,reaches))
-    if not best_ids:
+    if winner is None:
         # Only when every full-radius path fails, compare the measured endpoints.
         # Keep the same root-group priority, evidence checks and clearance checks.
         chosen_group = None
         for group,score,ids in short_paths:
             if chosen_group is not None and group != chosen_group:
                 break
-            if score>best_score:
-                score = validated_score(ids,score,best_score)
-                if score>best_score:
-                    info['best_path_update_count']+=1
-                    best_score,best_ids,chosen_group=score,ids,group
-    if not best_ids:
-        return [],[],info
-    return [rear.tolist()]+[gates[k].midpoint.tolist() for k in best_ids], [gates[k].cone_ids for k in best_ids],info
+            if score>best_score and consider(ids, score):
+                chosen_group = group
+    return winner, info
 
 
 def _steering_to(target_from_rear):
@@ -516,7 +558,8 @@ def boundary_chains(cone_estimates):
     return sorted(candidates,key=lambda c:c[0],reverse=True)
 
 
-def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(), allow_cold=False, sweep_distance=None):
+def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(),
+                    allow_cold=False, sweep_distance=None, rejected_sweeps=None):
     """Fit a measured row, then test both inward offsets against the vehicle and history."""
     sweep_distance = lookahead if sweep_distance is None else sweep_distance
     ordered = sorted(
@@ -560,7 +603,7 @@ def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDA
                 continue
             path = np.vstack((rear,ahead))
             steer,target = preferred_pursuit(path,lookahead)
-            if target is None or not clear_pursuit_arc(steer,sweep_distance,obstacles):
+            if target is None or not clear_pursuit_arc(steer,sweep_distance,obstacles,rejected_sweeps=rejected_sweeps):
                 continue
             if not all(clear_segment(a,b,obstacles) for a,b in zip(path,path[1:])):
                 continue
@@ -606,7 +649,7 @@ class SupportedPath:
             return None
         return cls(mode, sides.copy(), anchors, np.array(path[1:], dtype=float))
 
-    def follow(self, d, dt, speed, measurements, cone_estimates, lookahead, sweep_distance):
+    def follow(self, d, dt, speed, measurements, cone_estimates, lookahead, sweep_distance, *, rejected_sweeps=None):
         limits = PARAMS.continuation
         self.age_s += dt
         if self.age_s > limits.max_duration_s + 1e-10 or speed <= PARAMS.recovery.still_max_speed_m_per_s:
@@ -635,7 +678,7 @@ class SupportedPath:
             return None
         steer, target = preferred_pursuit(path, lookahead)
         positions = np.array([estimate.mean for estimate in cone_estimates])
-        if (target is None or not clear_pursuit_arc(steer, sweep_distance, positions)
+        if (target is None or not clear_pursuit_arc(steer, sweep_distance, positions, rejected_sweeps=rejected_sweeps)
                 or any(not clear_segment(a, b, positions) for a, b in zip(path, path[1:])
                        if np.linalg.norm(b-a) > 1e-9)):
             return None
@@ -809,6 +852,7 @@ class Policy:
                      lookahead_m=radius, lookahead_speed_limit_m_per_s=lookahead_limit, target_speed_limit_m_per_s=target_limit,
                      path_length_m=length,preview_curvature_per_m=preview_curvature,
                      pursuit_curvature_per_m=pursuit_curvature)
+        reply["cone_contact"]["selected_sweep"] = "clear"
         return reply
 
     def step(self, delta, observations, dt=CONE_ESTIMATION.default_dt_s, delta_cov=None, *, uncompensated_speed_m_per_s=None,
@@ -822,7 +866,9 @@ class Policy:
         """
         offset = (self.remembered_width/2 if self.offset_mode=="remembered" and self.remembered_width is not None
                   else self.default_offset)
+        rejected_sweeps = dict(possible_flange_brush=0, cone_center_in_footprint=0, clearance_uncertain=0)
         reply = dict(boundary_offset_mode=self.offset_mode,boundary_offset_m=offset,
+                     cone_contact=dict(selected_sweep=None, rejected_sweeps=rejected_sweeps),
                      measured_width_m=None,remembered_width_m=self.remembered_width,speed_m_per_s=0., steering_rad=0., state="stopped", reason="", cone_estimates=[], path=[],
                      adaptive=self.adaptive, cruise_speed_m_per_s=self.speed_m_per_s, lookahead_m=LOOKAHEAD,
                      preferred_lookahead_m=LOOKAHEAD, lookahead_speed_limit_m_per_s=None, target_speed_limit_m_per_s=None,
@@ -884,15 +930,17 @@ class Policy:
         sweep_speed = max(speed,next_speed)
         sweep_distance = max(FOOTPRINT.min_sweep_m, sweep_speed*(dt+FOOTPRINT.command_transit_s)
                              + sweep_speed**2/(2*VEHICLE.brake_m_per_s2))
-        path,gates,info = select_path(local,prior,lookahead,previous_width=self.remembered_width,
-                                     continuing_row=self.previous_mode=="single_boundary",sweep_distance=sweep_distance,
-                                     prior_sides=self.sides if self.since_bilateral_s<=ROWS.side_memory_s else None)
+        winner, info = _search_gate_paths(
+            local, prior, lookahead, previous_width=self.remembered_width,
+            continuing_row=self.previous_mode=="single_boundary", sweep_distance=sweep_distance,
+            prior_sides=self.sides if self.since_bilateral_s<=ROWS.side_memory_s else None, rejected_sweeps=rejected_sweeps)
         reply.update(info)
-        steer,target = preferred_pursuit(path,lookahead)
+        steer,target = 0., None
         support_sides = {}
-        if target is not None:
-            sides,width = bilateral_evidence(path,gates,local,anchor_horizon=anchor_horizon,
-                                            relaxed=True,previous_width=self.remembered_width)
+        if winner is not None:
+            path,gates = winner.path, winner.gate_cone_ids
+            steer,target = winner.steering, winner.target
+            sides,width = winner.sides, winner.width
             self.sides.update(sides)
             support_sides = sides
             self.since_bilateral_s = self.since_bilateral_m = 0.
@@ -903,7 +951,7 @@ class Policy:
                          gate_search="unified",boundary_offset_m=self.remembered_width/2 if self.offset_mode=="remembered" else self.default_offset)
         else:
             continuation = single_boundary(local,self.sides,lookahead,offset=offset,previous=prior,allow_cold=True,
-                                           sweep_distance=sweep_distance)
+                                           sweep_distance=sweep_distance,rejected_sweeps=rejected_sweeps)
             if continuation:
                 path = continuation["path"]
                 steer,target = preferred_pursuit(path,lookahead)
@@ -916,7 +964,8 @@ class Policy:
         if continuation_active and target is not None:
             self.supported_path = SupportedPath.from_decision(reply["path_mode"], support_sides, path, self.cone_estimates)
         elif continuation_active and self.supported_path is not None:
-            bridge = self.supported_path.follow(d, dt, speed, measurements, self.cone_estimates, lookahead, sweep_distance)
+            bridge = self.supported_path.follow(d, dt, speed, measurements, self.cone_estimates, lookahead, sweep_distance,
+                                                rejected_sweeps=rejected_sweeps)
             if bridge is not None:
                 reply.update(bridge)
                 path = bridge["path"]

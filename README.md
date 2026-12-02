@@ -44,6 +44,8 @@ Use `PolicySession()` for native screened VIO. Supply `imu_calibration` on start
 
 A successful `step` consumes the acquisition sequence and records the returned targets as the session’s previous command. Send that command once. An identity mismatch, duplicate or malformed required field raises `ValueError` before the policy consumes the capture. An adapter can correct that input and retry the same unconsumed sequence. Well-formed loss of native tracking or an invalid sensor interval goes through the motion and recovery checks and returns a command. Send returned zero-speed commands too. The adapter owns actuator authority, any watchdog and delivery confirmation. When delivery is uncertain, resolve it before advancing from that command history. Manual `reset()` establishes a new session.
 
+For native motion screening, `base_from_imu` accepts a proper 3 × 3 rotation or a 4 × 4 rigid transform. Pan compensation also needs the IMU position in metres and takes the 4 × 4 form. All entries must be finite. With elementwise absolute tolerance $10^{-4}$, the rotation must satisfy $R^T R=I$ and $\det R=+1$, and the last row of the homogeneous matrix must equal $(0,0,0,1)$. Supply calibration on the first native capture. At an epoch change the session accepts a replacement calibration, or reuses the previous one if omitted. If calibration fails validation, correct it and retry that acquisition. `ChassisIMU.samples` takes integer nanosecond timestamps and advances its correction history only after the entire batch succeeds. Retry a rejected batch from its first sample. [Calibration](src/cone_policy/imu_calibration.py) · [Pan compensation](src/cone_policy/pan_imu.py)
+
 The policy owns motion screening, cone tracking, two-sided and one-sided path selection, pursuit, speed control, pan search, optional pickup recovery and final command checks. Isaac supplies sensor acquisition, detector messages, native odometry and command delivery. The same session can consume matching observations from a ROS node or a DREAM Gym environment. Both adapters are future integrations.
 
 The startup profile groups the policy settings with adapter presets used to reproduce Isaac studies. The adapter applies camera selection, capture cadence, detector options, native tracker configuration and plant settings. The portable session owns the motion, mapping, planning, pan, recovery and command decisions documented here. The package reads it once at import. Set `CONE_POLICY_PARAMETERS` to the path of a complete profile before launching the process to override it. The Isaac adapter saves the effective profile and source hashes with its run. [Default profile](src/cone_policy/policy_parameters.toml) · [Public capture and session API](src/cone_policy/session.py)
@@ -53,6 +55,20 @@ The startup profile groups the policy settings with adapter presets used to repr
 An **observation** is a cone position measured in one capture. A **cone estimate** (`ConeEstimate`) stores the estimated position and covariance of one cone across captures. The first observation creates the estimate. Each later observation associated with it updates that same estimate. The `observation_count` field starts at 1, increases by 1 for each later match, and stays the same while the cone is unseen.
 
 Read `result.decision["cone_estimates"]` for the estimates and their local `cone_id` values. The pairs in `gate_cone_ids` follow the planned path. Each pair identifies the two cones bounding one gate, and the order within a pair carries no left/right meaning. In one-sided mode, `boundary_cone_ids` lists the cones along the chosen boundary in path order. An estimate keeps its ID while remembered, including when the cone is outside the current view. Once the estimate expires, observing the physical cone again can create a new ID. A manual restart, a new odometry epoch, or reanchoring after handling starts a fresh planner whose cone IDs begin at 1.
+
+## Read a footprint prediction
+
+`result.decision["cone_contact"]` describes the planner’s sweep over the braking horizon. `selected_sweep` is `"clear"` when the planner selected a driving arc and `None` when it selected none. Freshness, recovery and the final output checks still govern the command sent to the wheels.
+
+`rejected_sweeps` counts candidate footprint checks in this decision, grouped by their geometric result.
+
+| Field | Meaning |
+| --- | --- |
+| `possible_flange_brush` | The body reaches an estimated cone flange while its centre has positive clearance throughout the checked arc. |
+| `cone_center_in_footprint` | The body reaches or encloses a cone centre at a checked pose, or on the exact straight sweep. |
+| `clearance_uncertain` | The finest sampling bound leaves the clearance unresolved. |
+
+For example, a clear selected sweep and two possible brushes mean that two candidate sweeps were rejected and the planner found another arc to drive. Multiple candidates can encounter the same estimated cone. For the issued action read `result.output.command`. Measured physical contact requires independent evidence. [Footprint geometry and selection](src/cone_policy/policy.py)
 
 ## The first VIO gravity estimate
 

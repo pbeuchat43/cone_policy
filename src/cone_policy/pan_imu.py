@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Paul N. Beuchat. SPDX-License-Identifier: MIT
 """Estimate chassis motion from the panning camera's housing IMU for the motion screen and recovery."""
 from math import cos, sin
+from numbers import Integral
 
 import numpy as np
 
+from .imu_calibration import base_from_imu
 from .pan_servo import PAN_PIVOT_M
 
 
@@ -23,7 +25,7 @@ class ChassisIMU:
     """
 
     def __init__(self, calibration, servo, pivot=PAN_PIVOT_M):
-        neutral = np.asarray(calibration["base_from_imu"], dtype=float)
+        neutral = np.asarray(base_from_imu(calibration.get("base_from_imu"), require_translation=True))
         self.rotation = neutral[:3, :3]
         self.lever = neutral[:3, 3] - pivot
         self.gyro_period_ns = round(1e9 / calibration["rate_hz"])
@@ -34,10 +36,17 @@ class ChassisIMU:
         self.corrected_force = None
 
     def samples(self, batch):
+        """Advance the sensor clock and correction history together after a successful batch."""
+        last_gyro_stamp, last_accel_stamp = self.gyro_stamp, self.accel_stamp
+        accel_velocity, corrected_force = self.accel_velocity, self.corrected_force
         result = []
         for sample in batch:
-            stamp = sample["timestamp_ns"]
-            previous = self.gyro_stamp if self.gyro_stamp is not None else stamp - self.gyro_period_ns
+            stamp = sample.get("timestamp_ns")
+            accel_stamp = sample.get("accel_timestamp_ns", stamp)
+            if not all(isinstance(t, Integral) and not isinstance(t, bool) for t in (stamp, accel_stamp)):
+                raise ValueError("Pan compensation needs integer gyro and accelerometer timestamps in nanoseconds")
+            stamp, accel_stamp = int(stamp), int(accel_stamp)
+            previous = last_gyro_stamp if last_gyro_stamp is not None else stamp - self.gyro_period_ns
             angle = self.servo.angle_at(stamp)
             old_angle = self.servo.angle_at(previous)
             dt = (stamp - previous)*1e-9
@@ -45,11 +54,10 @@ class ChassisIMU:
                 raise ValueError("Non-increasing pan compensation gyro timestamp")
             gyro = rotate_yaw((old_angle+angle)/2., self.rotation @ sample["angular_velocity_rad_per_s"])
             gyro[2] -= (angle-old_angle)/dt
-            self.gyro_stamp = stamp
+            last_gyro_stamp = stamp
 
-            accel_stamp = sample.get("accel_timestamp_ns", stamp)
-            if accel_stamp != self.accel_stamp:
-                prior = self.accel_stamp if self.accel_stamp is not None else accel_stamp - self.accel_period_ns
+            if accel_stamp != last_accel_stamp:
+                prior = last_accel_stamp if last_accel_stamp is not None else accel_stamp - self.accel_period_ns
                 elapsed = (accel_stamp-prior)*1e-9
                 if elapsed <= 0. or accel_stamp > stamp:
                     raise ValueError("Invalid pan compensation accelerometer timestamp")
@@ -58,9 +66,11 @@ class ChassisIMU:
                 x, y, _ = rotate_yaw(end_angle, self.lever)
                 velocity = self.servo.rate_at(accel_stamp)*np.array((-y, x, 0.))
                 force = rotate_yaw(mid, self.rotation @ sample["specific_force_m_per_s2"])
-                force -= (velocity-self.accel_velocity)/elapsed
-                self.corrected_force = (self.rotation.T @ force).tolist()
-                self.accel_stamp, self.accel_velocity = accel_stamp, velocity
+                force -= (velocity-accel_velocity)/elapsed
+                corrected_force = (self.rotation.T @ force).tolist()
+                last_accel_stamp, accel_velocity = accel_stamp, velocity
             result.append(dict(sample, angular_velocity_rad_per_s=(self.rotation.T @ gyro).tolist(),
-                               specific_force_m_per_s2=self.corrected_force))
+                               specific_force_m_per_s2=corrected_force))
+        self.gyro_stamp, self.accel_stamp = last_gyro_stamp, last_accel_stamp
+        self.accel_velocity, self.corrected_force = accel_velocity, corrected_force
         return result

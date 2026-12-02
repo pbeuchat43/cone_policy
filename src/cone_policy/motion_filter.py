@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from numbers import Real
 from statistics import median
 
+from .imu_calibration import base_from_imu
 from .policy_parameters import PARAMS
 
 MOTION = PARAMS.motion
@@ -136,17 +137,8 @@ def screen_calibration(dt_s, calibration):
     rate_hz = calibration.get("rate_hz")
     if not isinstance(rate_hz, Real) or not math.isfinite(rate_hz) or rate_hz <= 0.:
         raise ValueError("imu_calibration.rate_hz must be finite and positive")
-    transform = calibration.get("base_from_imu")
-    try:
-        size = len(transform)
-        valid = size in (3, 4) and all(
-            len(row) == size and all(isinstance(value, Real) and math.isfinite(value) for value in row)
-            for row in transform)
-    except TypeError:
-        valid = False
-    if not valid:
-        raise ValueError("imu_calibration.base_from_imu requires a finite rotation or homogeneous transform")
-    return tuple(transform[2][:3]), MOTION.max_imu_gap_periods * 1e9 / rate_hz
+    transform = base_from_imu(calibration.get("base_from_imu"))
+    return transform[2][:3], MOTION.max_imu_gap_periods * 1e9 / rate_hz
 
 
 class MotionFilter:
