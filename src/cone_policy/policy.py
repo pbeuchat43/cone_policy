@@ -559,7 +559,7 @@ def boundary_chains(cone_estimates):
 
 
 def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDARY.fixed_offset_m, previous=(),
-                    allow_cold=False, sweep_distance=None, rejected_sweeps=None):
+                    allow_cold=False, require_confirmation=True, sweep_distance=None, rejected_sweeps=None):
     """Fit a measured row, then test both inward offsets against the vehicle and history."""
     sweep_distance = lookahead if sweep_distance is None else sweep_distance
     ordered = sorted(
@@ -576,7 +576,7 @@ def single_boundary(cone_estimates, sides, lookahead=LOOKAHEAD, *, offset=BOUNDA
         chain = [ordered[i] for i in indices]
         ids = [estimate.cone_id for estimate in chain]
         fresh = [estimate.cone_id for estimate in chain
-                 if estimate.is_confirmed and estimate.unseen <= FRESH_ROW_S]
+                 if estimate.unseen <= FRESH_ROW_S and (estimate.is_confirmed or not require_confirmation)]
         anchors = [i for i in ids if i in sides]
         if (len(fresh) < BOUNDARY.min_fresh_points
                 or (not anchors and (not allow_cold or len(fresh) < BOUNDARY.cold_min_fresh_points))):
@@ -712,15 +712,19 @@ class Policy:
         self.sides = {}
         self._clear_scene()
 
-    def _clear_scene(self):
-        """Forget cone and path evidence. Local cone IDs remain unique across a pose discontinuity."""
+    def _clear_geometry(self):
+        """Discard all cone and path evidence expressed in a previous chassis frame."""
         self.cone_estimates.clear()
         self.sides.clear()
-        self.remembered_width = None
         self.supported_path = None
         self.previous_path = np.empty((0, 2))
         self.previous_mode = "none"
         self.time_since_observation = math.inf
+
+    def _clear_scene(self):
+        """Forget the course after a discontinuity. Local cone IDs remain unique."""
+        self._clear_geometry()
+        self.remembered_width = None
         self.since_bilateral_s = self.since_bilateral_m = math.inf
 
     def accepts_delta(self, delta, dt):
@@ -862,7 +866,9 @@ class Policy:
         Observations are a sequence of detected ground-plane (x,y) positions
         in this capture's base. Output speed and front road-wheel angle are in
         m/s and radians. The returned path and cone estimate covariances share that base.
-        A manual display may request estimation_only to finish after the Kalman update.
+        With odometry explicitly off, supply the previous commanded speed and
+        only this capture's cone geometry is used. A manual display may request
+        estimation_only to finish after updating the cone estimates.
         """
         offset = (self.remembered_width/2 if self.offset_mode=="remembered" and self.remembered_width is not None
                   else self.default_offset)
@@ -884,6 +890,7 @@ class Policy:
             if (delta is not None or not math.isfinite(uncompensated_speed_m_per_s)
                     or not 0 <= uncompensated_speed_m_per_s <= VEHICLE.max_command_speed_m_per_s):
                 raise ValueError("uncompensated mode requires no ego delta and a valid previous command")
+            self._clear_geometry()
             d = np.zeros(3)
         covariance = self._motion_covariance(d, delta_cov) if self.accepts_delta(d, dt) else None
         if covariance is None:
@@ -951,6 +958,7 @@ class Policy:
                          gate_search="unified",boundary_offset_m=self.remembered_width/2 if self.offset_mode=="remembered" else self.default_offset)
         else:
             continuation = single_boundary(local,self.sides,lookahead,offset=offset,previous=prior,allow_cold=True,
+                                           require_confirmation=not uncompensated,
                                            sweep_distance=sweep_distance,rejected_sweeps=rejected_sweeps)
             if continuation:
                 path = continuation["path"]

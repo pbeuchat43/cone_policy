@@ -52,9 +52,11 @@ The startup profile groups the policy settings with adapter presets used to repr
 
 ## Cone estimates and local IDs
 
-An **observation** is a cone position measured in one capture. A **cone estimate** (`ConeEstimate`) stores the estimated position and covariance of one cone across captures. The first observation creates the estimate. Each later observation associated with it updates that same estimate. The `observation_count` field starts at 1, increases by 1 for each later match, and stays the same while the cone is unseen.
+An **observation** is a cone position measured in one capture. A **cone estimate** (`ConeEstimate`) stores its estimated position and covariance. With VO or VIO, the first observation creates the estimate. Each later observation associated with it updates that same estimate. The `observation_count` field starts at 1, increases by 1 for each later match, and stays the same while the cone is unseen.
 
 Read `result.decision["cone_estimates"]` for the estimates and their local `cone_id` values. The pairs in `gate_cone_ids` follow the planned path. Each pair identifies the two cones bounding one gate, and the order within a pair carries no left/right meaning. In one-sided mode, `boundary_cone_ids` lists the cones along the chosen boundary in path order. An estimate keeps its ID while remembered, including when the cone is outside the current view. Once the estimate expires, observing the physical cone again can create a new ID. A manual restart, a new odometry epoch, or reanchoring after handling starts a fresh planner whose cone IDs begin at 1.
+
+With `PolicySession(odometry_mode="off")`, supply `motion={"valid": False, "delta": None}`. Every exposure starts with empty cone and path geometry. Each admitted cone receives a new ID with `observation_count=1`. The planner tries connected Delaunay gates first. If those yield no path, a row of at least three distinct cones in the current exposure can qualify under the usual spacing, heading and clearance checks. An empty, expired or unsupported exposure issues zero drive. The session retains the estimated track width for later one-sided offsets, the previous issued command for speed control, and camera pan/search state. A manual restart clears these session values.
 
 ## Read a footprint prediction
 
