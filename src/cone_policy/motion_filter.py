@@ -37,7 +37,7 @@ def rear_signed_speed(d, dt):
 
 
 def gyro_turn(samples, axis, start, end, max_gap_ns):
-    """Integrate body-Z gyro over exactly these two exposures, including the tail."""
+    """Integrate body-Z gyro between the two sensor events, including the tail."""
     time=start
     angle=0.
     rate=None
@@ -101,7 +101,44 @@ def validate_motion_metadata(raw, sequence, *, previous_sequence=None, previous_
         raise ValueError('first_gravity_sequence changed within the odometry epoch')
     if raw.get('gravity_state', 'unknown') not in ('available', 'unavailable', 'unknown'):
         raise ValueError('gravity_state must be available, unavailable or unknown')
+    if 'visual_support' in raw and raw['visual_support'] not in (
+            'visually_supported', 'inertial_only', 'visual_loss', 'unknown'):
+        raise ValueError('unrecognized visual_support state')
+    for key in ('pose_available', 'native_tracker_restarted'):
+        if key in raw and type(raw[key]) is not bool:
+            raise ValueError(f'{key} must be boolean')
     return current
+
+
+class NativeVisualSupport:
+    """Qualify an incremental pose using visual evidence at both of its endpoints."""
+
+    def __init__(self):
+        self.reported = False
+        self.anchor_sequence = None
+
+    def admit(self, raw, sequence, *, epoch_changed, pair_event):
+        self.reported = self.reported or 'visual_support' in raw or pair_event
+        if not self.reported:
+            return raw
+        support = raw.get('visual_support', 'unknown')
+        consecutive = not epoch_changed and self.anchor_sequence == sequence - 1
+        finite_delta = raw['valid'] and all(map(math.isfinite, raw['delta']))
+        has_pose = raw.get('pose_available', finite_delta)
+        self.anchor_sequence = sequence if support == 'visually_supported' and has_pose else None
+
+        if support != 'visually_supported':
+            rejection = support
+        elif not has_pose:
+            rejection = 'pose_unavailable'
+        elif not consecutive:
+            rejection = 'awaiting_visual_anchor'
+        elif not finite_delta:
+            rejection = 'native_increment_unavailable'
+        else:
+            return dict(raw, visual_support=support, native_interval_rejection=None)
+        return dict(raw, visual_support=support, native_interval_rejection=rejection,
+                    valid=False, delta=None, source='stop', reason=rejection)
 
 
 class MotionEpoch:
@@ -109,12 +146,12 @@ class MotionEpoch:
     def __init__(self):
         self.identity = {}
 
-    def proposed(self, raw):
+    def proposed(self, raw, *, native=True):
         """Calculate a prospective identity that can be committed after data validation."""
         candidate = MotionEpoch()
         candidate.identity = self.identity.copy()
         changed = candidate.update(raw)
-        return candidate, changed
+        return candidate, changed or (native and raw.get('native_tracker_restarted') is True)
 
     def update(self, raw):
         fields = {key: raw[key] for key in
@@ -197,7 +234,7 @@ class MotionFilter:
         return due
 
     def update(self, raw, stamp, command, samples, points, *, sequence=None):
-        """Screen one increment. Pass the exposure sequence when delivery may skip captures."""
+        """Screen an endpoint-qualified native increment. PolicySession owns visual admission."""
         if sequence is None and raw.get('capture_sequence') is None:
             sequence = self.capture_sequence + 1
         candidate, epoch_changed = self.epoch.proposed(raw)
